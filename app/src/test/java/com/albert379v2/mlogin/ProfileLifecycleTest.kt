@@ -7,6 +7,7 @@ import com.albert379v2.mlogin.data.BrowserDatabase
 import com.albert379v2.mlogin.data.ProfileEntity
 import com.albert379v2.mlogin.data.ProfileStorageManager
 import com.albert379v2.mlogin.data.TabProfileRepository
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -181,6 +182,6 @@ class ProfileLifecycleTest {
         repository.closeProfile(profile.id)
         val sessions = repository.observeSessions(profile.contextId)
         // Una instantánea por pestaña (Fase 1: restaurar por URL).
-        assertEquals(2, kotlinx.coroutines.flow.first(sessions).size)
+        assertEquals(2, sessions.first().size)
     }
 }
