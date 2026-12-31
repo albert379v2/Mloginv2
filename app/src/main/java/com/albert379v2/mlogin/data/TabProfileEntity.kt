@@ -14,9 +14,17 @@ package com.albert379v2.mlogin.data
  *   La carpeta en disco sigue llamándose `tab_N` para no mover nada.
  *
  * Conversiones: [toProfileEntity] / [toTabEntity] para persistir, y
- * [from] para reconstruir desde Room. En el Paso 2/3 este adaptador se
- * elimina y el ViewModel/UI pasan a usar [ProfileEntity] + [TabEntity]
- * directamente (ver PASO1-NOTAS.md).
+ * [from] para reconstruir desde Room.
+ *
+ * DECISIÓN Paso 2: el adaptador SE MANTIENE (no se elimina en este
+ * paso). El ciclo de vida perfil/pestaña ya es el modelo nuevo
+ * (ProfileRepository: launch/close/switch, TabEntity por hija), pero
+ * la UI (MLoginRoot, cuadrícula, diálogos) y el ViewModel todavía
+ * identifican cada perfil por su vista "perfil + pestaña activa" en
+ * 23 archivos / ~156 referencias: quitarlo ahora obligaría a
+ * reescribir toda la UI en este mismo paso (eso es el Paso 4).
+ * Se elimina en el Paso 3/4, cuando ViewModel/UI usen
+ * [ProfileEntity] + [TabEntity] directamente (ver PASO2-NOTAS.md).
  */
 data class TabProfileEntity(
     val id: String,

@@ -63,7 +63,10 @@ class ProfileLibraryTest {
     fun bookmarksAreIsolatedPerContainerAndDeduplicate() = runTest {
         val tabA = repository.createNewTab()!!
         val tabB = repository.createNewTab()!!
+        // Paso 2: la hija es una TabEntity dentro del perfil tabA
+        // (mismo contenedor porque es del perfil, no de la pestaña).
         val child = repository.createChildTab(tabA, "https://example.com/hija")!!
+        assertEquals(tabA.id, child.profileId)
 
         assertTrue(repository.addBookmark(tabA.id, "https://example.com/a", "Ejemplo A"))
         // Duplicado en el mismo contenedor: no entra dos veces.
@@ -75,10 +78,11 @@ class ProfileLibraryTest {
         val bookmarksA = repository.observeBookmarks(tabA.contextId).first()
         assertEquals(1, bookmarksA.size)
         assertEquals("Ejemplo A", bookmarksA[0].title)
-        // La hija comparte contenedor: ve los marcadores del origen.
+        // La hija comparte contenedor: el perfil ve los mismos
+        // marcadores desde cualquiera de sus pestañas.
         assertEquals(
             bookmarksA.map { it.url },
-            repository.observeBookmarks(child.contextId).first().map { it.url }
+            repository.observeBookmarks(tabA.contextId).first().map { it.url }
         )
         // Aislamiento: el otro contenedor solo ve lo suyo.
         val bookmarksB = repository.observeBookmarks(tabB.contextId).first()
@@ -149,8 +153,9 @@ class ProfileLibraryTest {
         repository.closeTab(source.id, wipeData = false)
         assertEquals(1, repository.observeSessions(source.contextId).first().size)
 
-        // Borrar la hija no borra nada: el origen sigue en el contenedor.
-        repository.closeTab(child.id, wipeData = true)
+        // Borrar la hija (Paso 2: TabEntity dentro del perfil) no
+        // borra nada: el perfil sigue en el contenedor.
+        repository.closeTabInProfile(child.id)
         assertEquals(1, repository.observeBookmarks(source.contextId).first().size)
         assertEquals(1, repository.observeSessions(source.contextId).first().size)
 

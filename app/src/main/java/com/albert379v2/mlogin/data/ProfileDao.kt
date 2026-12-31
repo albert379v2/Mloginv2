@@ -226,6 +226,13 @@ interface ProfileDao {
     )
     suspend fun updateLastAccessedAt(id: String, lastAccessedAt: Long): Int
 
+    /** Pestaña activa del perfil (la decide el snapshot al cerrar o el cambio de pestaña). */
+    @Query(
+        "UPDATE profiles SET lastActiveTabId = :lastActiveTabId, " +
+            "lastAccessedAt = :lastAccessedAt WHERE id = :id"
+    )
+    suspend fun updateLastActiveTab(id: String, lastActiveTabId: String?, lastAccessedAt: Long): Int
+
     @Query(
         "UPDATE profiles SET state = 'ACTIVE', sortOrder = :sortOrder, " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"

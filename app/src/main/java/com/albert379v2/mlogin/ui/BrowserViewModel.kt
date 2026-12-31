@@ -25,7 +25,10 @@ import com.albert379v2.mlogin.data.BatchAutodetectOutcome
 import com.albert379v2.mlogin.data.BatchProxyPlan
 import com.albert379v2.mlogin.data.NewTabProfileConfig
 import com.albert379v2.mlogin.data.ProfileTemplateEntity
+import com.albert379v2.mlogin.data.TabProfileRepository.ProfileSnapshot
 import com.albert379v2.mlogin.data.ProfileTemplateRules
+import com.albert379v2.mlogin.data.ProfileWithTabs
+import com.albert379v2.mlogin.data.TabEntity
 import com.albert379v2.mlogin.data.ProxyAssignmentMode
 import com.albert379v2.mlogin.data.ProfileLocale
 import com.albert379v2.mlogin.data.ProfileStorageManager
@@ -108,6 +111,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     // Callbacks arrive on the main thread, launches queue in order, and
     // the Mutex (FIFO) keeps that order through the suspending writes.
     private val navigationWriteMutex = Mutex()
+
+    // Paso 2: un solo perfil activo a la vez. Este Mutex serializa
+    // lanzar/cerrar/cambiar de perfil, para que dos pulsaciones
+    // rápidas (o un cambio mientras otro cierra) no dejen dos
+    // perfiles ACTIVE ni un snapshot a medias. Las funciones públicas
+    // toman el Mutex y delegan en las versiones *Locked (que asumen
+    // que ya se tiene); nunca se anida el Mutex.
+    private val profileMutex = Mutex()
+    private val activeProfileIdFlow = MutableStateFlow<String?>(null)
+    val activeProfileId: StateFlow<String?> = activeProfileIdFlow.asStateFlow()
 
     // Historial del contenedor activo para la pantalla de historial.
     // Siempre filtrado por el contextId del perfil actual; jamás se
@@ -499,6 +512,98 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // --- Ciclo de vida del perfil (Paso 2, estilo GoLogin) -------------
+    // Un perfil abre el motor y dentro funciona como un navegador
+    // normal con muchas pestañas; al cerrar o cambiar se guarda su
+    // snapshot en silencio y se libera el motor para el siguiente
+    // perfil. Solo un perfil activo a la vez (profileMutex).
+
+    /** Lanza un perfil (lo marca ACTIVE, restaura sus pestañas por URL). */
+    fun launchProfile(profileId: String, onReady: (ProfileWithTabs) -> Unit) {
+        viewModelScope.launch {
+            val domain = repository.getProfileById(profileId) ?: return@launch
+            val doLaunch: () -> Unit = {
+                viewModelScope.launch {
+                    val launched = profileMutex.withLock { launchProfileLocked(profileId) }
+                    if (launched != null) onReady(launched)
+                }
+            }
+            if (domain.id !in launchedTabIdsFlow.value && ProfileIpSyncRules.needsIpSync(domain)) {
+                runWithPreLaunchSync(domain) { doLaunch() }
+            } else {
+                doLaunch()
+            }
+        }
+    }
+
+    /** Cierra un perfil guardando su snapshot en silencio (botón stop). */
+    fun stopProfile(profileId: String, onStopped: (ProfileSnapshot) -> Unit) {
+        viewModelScope.launch {
+            val snapshot = profileMutex.withLock { closeProfileLocked(profileId) }
+            if (snapshot != null) onStopped(snapshot)
+        }
+    }
+
+    /** Cambia de perfil: cierra el anterior (snapshot silencioso) y lanza el siguiente. */
+    fun switchProfile(
+        fromProfileId: String?,
+        toProfileId: String,
+        onReady: (ProfileWithTabs) -> Unit
+    ) {
+        viewModelScope.launch {
+            val domain = repository.getProfileById(toProfileId) ?: return@launch
+            val doSwitch: () -> Unit = {
+                viewModelScope.launch {
+                    val launched = profileMutex.withLock {
+                        if (fromProfileId != null && fromProfileId != toProfileId) {
+                            closeProfileLocked(fromProfileId)
+                        }
+                        launchProfileLocked(toProfileId)
+                    }
+                    if (launched != null) onReady(launched)
+                }
+            }
+            if (domain.id !in launchedTabIdsFlow.value && ProfileIpSyncRules.needsIpSync(domain)) {
+                runWithPreLaunchSync(domain) { doSwitch() }
+            } else {
+                doSwitch()
+            }
+        }
+    }
+
+    /** Pestañas guardadas de un perfil (Fase 1: restaurar por URL). */
+    fun restoreProfileTabs(profileId: String, onTabs: (List<TabEntity>) -> Unit) {
+        viewModelScope.launch {
+            onTabs(repository.restoreProfileTabs(profileId))
+        }
+    }
+
+    /** Asume profileMutex: marca ACTIVE y activa su flujo de UI. */
+    private suspend fun launchProfileLocked(profileId: String): ProfileWithTabs? {
+        val launched = repository.launchProfile(profileId) ?: return null
+        activeProfileIdFlow.value = profileId
+        activeTabIdFlow.value = profileId
+        launchedTabIdsFlow.update { it + profileId }
+        showTabGridFlow.value = false
+        findInPageFlow.value = FindInPageState()
+        return launched
+    }
+
+    /** Asume profileMutex: snapshot silencioso + limpia el estado de UI de sus pestañas. */
+    private suspend fun closeProfileLocked(profileId: String): ProfileSnapshot? {
+        val snapshot = repository.closeProfile(profileId) ?: return null
+        launchedTabIdsFlow.update { it - snapshot.tabIds.toSet() - profileId }
+        suspendedTabIdsFlow.update { it - snapshot.tabIds.toSet() }
+        liveStatesFlow.update { map -> map.filterKeys { it !in snapshot.tabIds } }
+        thumbnailsFlow.update { map -> map.filterKeys { it !in snapshot.tabIds && it != profileId } }
+        if (activeTabIdFlow.value == profileId) {
+            activeTabIdFlow.value = null
+            showTabGridFlow.value = true
+        }
+        if (activeProfileIdFlow.value == profileId) activeProfileIdFlow.value = null
+        return snapshot
+    }
+
     fun skipPreparingProfile() {
         val skip = pendingSkipPrepare ?: return
         pendingSkipPrepare = null
@@ -692,19 +797,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     /**
      * Opens a child tab when the USER asks for one (long-press menu ->
-     * "Abrir en pestaña hija"). The child shares the source profile's
-     * context and proxy (see TabProfileRepository.createChildTab) and
-     * becomes the active tab; the caller then ensures its session.
-     * [onCreated] receives null when it must be refused (tab limit or
-     * source gone). Pages asking for a window on their own
-     * (target="_blank" / window.open()) no longer come through here:
-     * Option B loads those in the current tab (see
-     * GeckoEngineManager.onNewSession).
+     * "Abrir en pestaña hija"). Paso 2: la hija es una [TabEntity]
+     * DENTRO del perfil origen (mismo contextId/proxy/cookies), no un
+     * perfil nuevo. [onCreated] recibe la pestaña creada (o null si
+     * hay que rechazarla: límite de 10 pestañas por perfil u origen
+     * desaparecido); quien llama asegura su sesión Gecko con
+     * `ensureTabSession(perfil, hija)`. La pestaña activa del perfil
+     * pasa a ser la hija; el id activo de la UI sigue siendo el del
+     * perfil (la cuadrícula todavía lista perfiles, Paso 4).
+     * Pages asking for a window on their own (target="_blank" /
+     * window.open()) no longer come through here: Option B loads
+     * those in the current tab (see GeckoEngineManager.onNewSession).
      */
     fun openChildTab(
         sourceTabId: String,
         uri: String,
-        onCreated: (TabProfileEntity?) -> Unit
+        onCreated: (TabEntity?) -> Unit
     ) {
         viewModelScope.launch {
             val source = repository.getProfileById(sourceTabId)
@@ -719,7 +827,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 onCreated(null)
                 return@launch
             }
-            activeTabIdFlow.value = child.id
             launchedTabIdsFlow.update { it + child.id }
             showTabGridFlow.value = false
             findInPageFlow.value = FindInPageState()
@@ -1291,29 +1398,34 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         onClosed: (
             closed: TabProfileEntity,
             hasRemainingProfiles: Boolean,
-            contextStillUsed: Boolean
+            contextStillUsed: Boolean,
+            tabIds: List<String>
         ) -> Unit
     ) {
         viewModelScope.launch {
+            // Pestañas del perfil ANTES de cerrar: con wipe se borran
+            // en cascada, y el motor necesita sus ids para cerrarlas.
+            val tabIds = repository.getTabsForProfile(tabId).map { it.id }
             val closed = repository.closeTab(tabId, wipeData)
             closingTabFlow.value = null
             if (closed != null) {
-                launchedTabIdsFlow.update { it - tabId }
+                launchedTabIdsFlow.update { it - tabId - tabIds.toSet() }
                 if (wipeData) {
-                    thumbnailsFlow.update { it - tabId }
-                    liveStatesFlow.update { it - tabId }
+                    thumbnailsFlow.update { it - tabId - tabIds.toSet() }
+                    liveStatesFlow.update { map -> map.filterKeys { it !in tabIds } }
                 }
                 if (activeTabIdFlow.value == tabId) {
                     activeTabIdFlow.value = null
                     showTabGridFlow.value = true
                 }
                 val hasRemainingProfiles = repository.getAllContextIds().isNotEmpty()
-                // Child tabs share the source contextId: wiping it while a
-                // sibling remains would destroy the sibling's session data
-                // and proxy rules, so the caller must skip the wipe then.
+                // Otro perfil con el mismo contextId (solo filas
+                // heredadas de la migración v15): borrarlo mientras
+                // sigue en uso destruiría sus datos y reglas de proxy,
+                // así que quien llama debe saltarse el borrado entonces.
                 val contextStillUsed =
                     repository.hasOtherProfileWithContext(closed.contextId, closed.id)
-                onClosed(closed, hasRemainingProfiles, contextStillUsed)
+                onClosed(closed, hasRemainingProfiles, contextStillUsed, tabIds)
             }
         }
     }

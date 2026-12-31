@@ -28,14 +28,15 @@ import androidx.room.PrimaryKey
  */
 @Entity(
     tableName = "profiles",
-    // Índice NO único (Paso 1): el modelo transitorio todavía crea una
-    // fila de perfil por pestaña hija (createChildTab) y las hijas
-    // COMPARTEN el contextId del origen. Con unique=true, el upsert
-    // REPLACE de la hija borraba en silencio la fila del perfil origen
-    // (y en cascada su pestaña), lo que rompía historial, marcadores y
-    // sesiones de los tests de contenedor. En el Paso 2, cuando la hija
-    // pase a ser una TabEntity dentro del perfil origen, el índice
-    // vuelve a ser único: un contextId = un perfil.
+    // Índice NO único (Paso 1 y 2, decisión documentada): desde el
+    // Paso 2 las hijas ya NO crean fila de perfil, así que ningún
+    // perfil NUEVO comparte contextId con otro (cada creación genera
+    // uno fresco). PERO el índice se mantiene no único a propósito:
+    // las bases migradas de v15 ya contienen filas duplicadas
+    // (en el modelo viejo cada pestaña hija ERA una fila de perfil
+    // con el contextId del origen), y poner unique=true rompería
+    // la migración v15->v16 / la validación de Room en esas bases.
+    // La unicidad la garantiza el código, no el constraint.
     indices = [Index(value = ["contextId"], unique = false)]
 )
 data class ProfileEntity(

@@ -205,55 +205,176 @@ class TabProfileRepository(
     }
 
     /**
-     * Creates a child tab for target="_blank" / window.open(): a new tab
-     * row that SHARES the source profile's contextId, proxy and device /
-     * locale / timezone settings, so the new window keeps the same
-     * container, cookies and routing as its opener instead of falling
-     * into a different (possibly direct) profile. Only identity fields
-     * (id, slot, thumbnail directory) are new. Returns null at the tab
-     * limit; callers must then refuse the window, never reuse a tab from
-     * another profile.
-     *
-     * TRANSITORIO (Paso 1): todavía crea una fila de perfil nueva que
-     * comparte `contextId` con el origen, como hacía antes. En el Paso 2
-     * esto pasa a crear una [TabEntity] dentro del perfil origen, sin
-     * identidad nueva (ver PASO1-NOTAS.md).
+     * Snapshot silencioso de un perfil al cerrarlo (Paso 2, estilo
+     * GoLogin): cuántas pestañas se guardaron, cuál estaba activa y
+     * cuándo. No borra nada: las pestañas quedan en `tabs` y el
+     * storage Gecko queda intacto (lo libera el motor, sin borrarlo).
      */
-    suspend fun createChildTab(source: TabProfileEntity, initialUrl: String): TabProfileEntity? {
-        if (profileDao.countAllProfiles() >= MAX_PROFILES) return null
-        val openTabs = profileDao.getOpenProfilesSync()
-        if (openTabs.size >= MAX_OPEN_TABS) return null
+    data class ProfileSnapshot(
+        val profileId: String,
+        val contextId: String,
+        val tabIds: List<String>,
+        val lastActiveTabId: String?,
+        val snapshotVersion: Int,
+        val snapshotUpdatedAt: Long
+    ) {
+        val tabCount: Int get() = tabIds.size
+    }
 
-        val nextSlot = suggestNextSlotNumber()
-        val tabId = "tab_$nextSlot"
-        // Re-read the source row: the caller may hold a stale snapshot, and
-        // the child must inherit the proxy/config as currently stored.
-        val freshSource = fetchDomain(source.id) ?: source
-        val child = freshSource.copy(
-            id = tabId,
-            slotNumber = nextSlot,
-            currentUrl = initialUrl.trim().ifEmpty { DEFAULT_HOME_URL },
-            pageTitle = if (freshSource.isIncognito) "Incógnito · Nueva pestaña" else "Nueva pestaña",
-            profileDirName = tabId,
-            isOpen = true,
-            sortOrder = (openTabs.maxOfOrNull { it.sortOrder } ?: 0) + 1,
-            lastAccessedAt = System.currentTimeMillis(),
-            cachedHealthJson = "",
-            cachedHealthAt = 0L,
-            // Pestaña nueva: sin heredar el lastActiveTabId del origen,
-            // o su pestaña colisionaría con la del perfil origen (mismo
-            // id de pestaña). null = se deriva del id nuevo ("tab_N_tab").
-            lastActiveTabId = null,
-            snapshotVersion = 1,
-            snapshotUpdatedAt = 0L,
-            // Hereda carpeta/etiquetas/estado del origen, pero no el
-            // fijado: fijar es del perfil, no de cada pestaña hija.
-            isPinned = false
+    /** Pestañas de un perfil, en orden. Fase 1 de restauración: por URL. */
+    suspend fun getTabsForProfile(profileId: String): List<TabEntity> =
+        tabDao.getTabsForProfile(profileId)
+
+    suspend fun getActiveTabForProfile(profileId: String): TabEntity? =
+        tabDao.getActiveTabForProfile(profileId)
+
+    suspend fun getProfileWithTabs(profileId: String): ProfileWithTabs? =
+        profileDao.getProfileWithTabsById(profileId)
+
+    /**
+     * Creates a child tab for target="_blank" / window.open(): a new
+     * [TabEntity] DENTRO del perfil origen (Paso 2). Comparte el
+     * contextId, el proxy, la huella y las cookies del origen porque
+     * son del perfil, no de la pestaña: no se crea ninguna fila de
+     * perfil nueva y no se consume el tope de 10 perfiles. Id
+     * determinista `"${origen}_tab_N"` (N = primer hueco libre, la
+     * principal es `..._tab`). Devuelve null al llegar a
+     * [MAX_TABS_PER_PROFILE] pestañas en ese perfil; quien llama debe
+     * rechazar la ventana, nunca reutilizar una pestaña de otro perfil.
+     */
+    suspend fun createChildTab(source: TabProfileEntity, initialUrl: String): TabEntity? {
+        val withTabs = profileDao.getProfileWithTabsById(source.id) ?: return null
+        val tabs = withTabs.tabs
+        if (tabs.size >= MAX_TABS_PER_PROFILE) return null
+        val usedSuffixes = tabs.mapNotNull { tab ->
+            tab.id.removePrefix("${source.id}_tab_").toIntOrNull()
+                .takeIf { tab.id.startsWith("${source.id}_tab_") }
+        }.toSet()
+        val suffix = generateSequence(2) { it + 1 }.first { it !in usedSuffixes }
+        val now = System.currentTimeMillis()
+        val child = TabEntity(
+            id = "${source.id}_tab_$suffix",
+            profileId = source.id,
+            url = initialUrl.trim().ifEmpty { DEFAULT_HOME_URL },
+            title = if (source.isIncognito) "Incógnito · Nueva pestaña" else "Nueva pestaña",
+            sortOrder = (tabs.maxOfOrNull { it.sortOrder } ?: 0) + 1,
+            isActive = true,
+            createdAt = now,
+            lastAccessedAt = now
         )
-        storageManager.ensureProfileDirectory(child.profileDirName, child.contextId)
-        persist(child)
+        tabDao.upsert(child)
+        tabDao.setActiveTab(source.id, child.id)
+        profileDao.updateLastActiveTab(source.id, child.id, now)
         return child
     }
+
+    /**
+     * Cierra UNA pestaña dentro de su perfil (no el perfil). Borra su
+     * fila `tabs`; si era la activa, activa la primera que queda y
+     * actualiza `lastActiveTabId`. Si era la última, el perfil queda
+     * sin pestañas y `lastActiveTabId = null` (al relanzarlo se abre
+     * su `startUrl`). Nunca toca historial/marcadores del contenedor:
+     * son del perfil, no de la pestaña.
+     */
+    suspend fun closeTabInProfile(tabId: String): TabEntity? {
+        val tab = tabDao.getTabById(tabId) ?: return null
+        val wasActive = tab.isActive
+        tabDao.deleteById(tabId)
+        val remaining = tabDao.getTabsForProfile(tab.profileId)
+        val now = System.currentTimeMillis()
+        if (remaining.isEmpty()) {
+            profileDao.updateLastActiveTab(tab.profileId, null, now)
+        } else if (wasActive) {
+            val next = remaining.first()
+            tabDao.setActiveTab(tab.profileId, next.id)
+            profileDao.updateLastActiveTab(tab.profileId, next.id, now)
+        }
+        return tab
+    }
+
+    /**
+     * Lanza un perfil: lo marca ACTIVE y devuelve perfil + pestañas
+     * (Fase 1: se restauran por URL). Si ya estaba ACTIVE, lo devuelve
+     * tal cual, sin tocar su orden. No crea pestañas ni toca el motor.
+     */
+    suspend fun launchProfile(profileId: String): ProfileWithTabs? {
+        val withTabs = profileDao.getProfileWithTabsById(profileId) ?: return null
+        if (withTabs.profile.isActive) return withTabs
+        val openProfiles = profileDao.getOpenProfilesSync()
+        profileDao.restoreProfile(
+            id = profileId,
+            sortOrder = (openProfiles.maxOfOrNull { it.sortOrder } ?: 0) + 1,
+            lastAccessedAt = System.currentTimeMillis()
+        )
+        val launched = profileDao.getProfileWithTabsById(profileId) ?: return null
+        storageManager.ensureProfileDirectory(launched.profile.profileDirName, launched.profile.contextId)
+        return launched
+    }
+
+    /**
+     * Cierra un perfil y guarda su snapshot EN SILENCIO (Paso 2,
+     * estilo GoLogin): una instantánea de sesión anterior por cada
+     * pestaña (URL/título), `lastActiveTabId`, `snapshotVersion = 1` y
+     * `snapshotUpdatedAt = ahora`, y estado CLOSED. No pregunta nada.
+     * No borra pestañas ni storage: al relanzarlo, [restoreProfileTabs]
+     * devuelve sus pestañas por URL (Fase 1). El motor debe cerrar sus
+     * sesiones con `clearContextStorage = false` (ver
+     * GeckoEngineManager.closeProfileSessions).
+     */
+    suspend fun closeProfile(profileId: String): ProfileSnapshot? {
+        val withTabs = profileDao.getProfileWithTabsById(profileId) ?: return null
+        val profile = withTabs.profile
+        val now = System.currentTimeMillis()
+        if (!profile.isActive) {
+            return ProfileSnapshot(
+                profileId = profile.id,
+                contextId = profile.contextId,
+                tabIds = withTabs.tabs.map { it.id },
+                lastActiveTabId = profile.lastActiveTabId,
+                snapshotVersion = profile.snapshotVersion,
+                snapshotUpdatedAt = profile.snapshotUpdatedAt
+            )
+        }
+        val domain = TabProfileEntity.from(withTabs)
+        withTabs.tabs.forEach { tab -> recordSessionSnapshotForTab(domain, tab) }
+        val activeTab = withTabs.activeTab()
+        profileDao.updateSnapshotMeta(
+            id = profileId,
+            lastActiveTabId = activeTab?.id,
+            snapshotVersion = 1,
+            snapshotUpdatedAt = now
+        )
+        profileDao.updateProfileState(
+            profileId,
+            state = ProfileEntity.STATE_CLOSED,
+            lastAccessedAt = now
+        )
+        return ProfileSnapshot(
+            profileId = profile.id,
+            contextId = profile.contextId,
+            tabIds = withTabs.tabs.map { it.id },
+            lastActiveTabId = activeTab?.id,
+            snapshotVersion = 1,
+            snapshotUpdatedAt = now
+        )
+    }
+
+    /**
+     * Cambia de perfil: cierra el anterior (snapshot silencioso) y
+     * lanza el siguiente. Solo un perfil activo a la vez; la
+     * serialización contra cambios rápidos la hace el Mutex del
+     * ViewModel, no aquí. Si `fromProfileId` es null, solo lanza.
+     */
+    suspend fun switchProfile(fromProfileId: String?, toProfileId: String): ProfileWithTabs? {
+        if (fromProfileId != null && fromProfileId != toProfileId) {
+            closeProfile(fromProfileId)
+        }
+        return launchProfile(toProfileId)
+    }
+
+    /** Pestañas guardadas de un perfil, en orden: restauración Fase 1, por URL. */
+    suspend fun restoreProfileTabs(profileId: String): List<TabEntity> =
+        tabDao.getTabsForProfile(profileId)
 
     /**
      * Clona un perfil: copia su configuración (proxy, dispositivo,
@@ -503,7 +624,10 @@ class TabProfileRepository(
         } else {
             // Archivar guarda una instantánea de sesión anterior (página
             // principal recordada), salvo que guardar historial esté
-            // apagado en el perfil.
+            // apagado en el perfil. Solo la pestaña activa: el guardado
+            // de TODAS las pestañas es el snapshot de closeProfile
+            // (Paso 2, botón stop), que es el camino que usa la UI
+            // para cerrar un perfil con sus datos.
             recordSessionSnapshot(profile)
             profileDao.updateProfileState(
                 tabId,
@@ -688,20 +812,46 @@ class TabProfileRepository(
      * página solo actualiza la fecha de la última instantánea.
      */
     suspend fun recordSessionSnapshot(profile: TabProfileEntity): Boolean {
+        val withTabs = profileDao.getProfileWithTabsById(profile.id)
+        val activeTab = withTabs?.activeTab()
+        return if (activeTab != null) {
+            recordSessionSnapshotForTab(profile, activeTab)
+        } else {
+            // Sin pestañas en Room (perfil viejo en memoria): la activa
+            // es la del modelo de dominio.
+            recordSessionSnapshotForTab(
+                profile,
+                TabEntity(
+                    id = profile.lastActiveTabId ?: ProfileEntity.tabIdFor(profile.id),
+                    profileId = profile.id,
+                    url = profile.currentUrl,
+                    title = profile.pageTitle
+                )
+            )
+        }
+    }
+
+    /**
+     * Instantánea de sesión anterior de UNA pestaña del perfil
+     * (Paso 2): misma regla que [recordSessionSnapshot], pero con la
+     * URL/título de esa pestaña, no de la activa. Así cerrar el perfil
+     * guarda todas sus pestañas para restaurarlas por URL (Fase 1).
+     */
+    suspend fun recordSessionSnapshotForTab(profile: TabProfileEntity, tab: TabEntity): Boolean {
         val sessions = profileSessionDao ?: return false
         if (!profile.saveHistory) return false
-        val url = profile.currentUrl.trim()
+        val url = tab.url.trim()
         if (!ProfileLibraryRules.isBookmarkableUrl(url)) return false
         val now = System.currentTimeMillis()
         val latest = sessions.latest(profile.contextId)
         if (latest != null && latest.url == url) {
-            sessions.touch(latest.id, profile.pageTitle.trim(), now)
+            sessions.touch(latest.id, tab.title.trim(), now)
         } else {
             sessions.insert(
                 ProfileSessionEntity(
                     contextId = profile.contextId,
                     url = url,
-                    title = profile.pageTitle.trim(),
+                    title = tab.title.trim(),
                     closedAt = now
                 )
             )

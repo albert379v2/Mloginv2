@@ -76,18 +76,20 @@ class HistoryProfileTest {
     @Test
     fun childTabSharesHistoryAndDeletingLastProfileClearsIt() = runTest {
         val source = repository.createNewTab()!!
+        // Paso 2: la hija es una TabEntity DENTRO del perfil origen
+        // (mismo contextId porque es del perfil, no de la pestaña).
         val child = repository.createChildTab(source, "https://example.com/hija")!!
-        assertEquals(source.contextId, child.contextId)
+        assertEquals(source.id, child.profileId)
 
-        repository.recordHistoryVisit(child.id, "https://example.com/hija")
+        repository.recordHistoryVisit(source.id, "https://example.com/hija")
         assertEquals(
             1,
             repository.observeHistory(source.contextId).first().size
         )
 
-        // Borrar la hija no borra el historial: la origen sigue usando el
-        // contenedor.
-        repository.closeTab(child.id, wipeData = true)
+        // Borrar la hija no borra el historial: el perfil sigue usando
+        // el contenedor.
+        repository.closeTabInProfile(child.id)
         assertEquals(
             1,
             repository.observeHistory(source.contextId).first().size
@@ -104,10 +106,12 @@ class HistoryProfileTest {
         val child = repository.createChildTab(source, "https://example.com/x")!!
         repository.recordHistoryVisit(source.id, "https://example.com/x")
 
-        repository.clearHistoryForTab(child)
+        // Cerrar la hija (Paso 2: TabEntity dentro del perfil) no
+        // borra el historial del contenedor: el perfil sigue vivo.
+        repository.closeTabInProfile(child.id)
         assertEquals(1, repository.observeHistory(source.contextId).first().size)
 
-        repository.closeTab(child.id, wipeData = true)
+        // Limpiar el historial del perfil sí lo vacía.
         repository.clearHistoryForTab(source)
         assertTrue(repository.observeHistory(source.contextId).first().isEmpty())
     }

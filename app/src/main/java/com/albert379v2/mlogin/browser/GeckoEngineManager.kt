@@ -487,23 +487,54 @@ class GeckoEngineManager(
         )
     }
 
+    /**
+     * Sesión de la pestaña ACTIVA del perfil (compatibilidad: la UI
+     * todavía identifica cada perfil por su pestaña principal).
+     * Delega en [ensureTabSession] con esa pestaña.
+     */
     fun ensureTabSession(
         profile: TabProfileEntity,
         activityContext: Context,
         makeActive: Boolean = false
     ) {
-        liveTabs[profile.id]?.let { holder ->
+        val tab = com.albert379v2.mlogin.data.TabEntity(
+            id = profile.lastActiveTabId
+                ?: com.albert379v2.mlogin.data.ProfileEntity.tabIdFor(profile.id),
+            profileId = profile.id,
+            url = profile.currentUrl,
+            title = profile.pageTitle,
+            isActive = true
+        )
+        ensureTabSession(profile, tab, activityContext, makeActive)
+    }
+
+    /**
+     * Sesión de UNA pestaña dentro de un perfil (Paso 2): la sesión
+     * Gecko se identifica por el id de la PESTAÑA (`tab.id`), no por el
+     * del perfil, así varias pestañas del mismo perfil pueden tener
+     * sesión viva a la vez compartiendo su `contextId` (cookies, proxy
+     * y reglas). El estado dormido también se guarda por pestaña.
+     * Cargar/restaurar pasa por los mismos gates fail-closed que una
+     * carga normal: nunca directo si el perfil usa proxy.
+     */
+    fun ensureTabSession(
+        profile: TabProfileEntity,
+        tab: com.albert379v2.mlogin.data.TabEntity,
+        activityContext: Context,
+        makeActive: Boolean = false
+    ) {
+        liveTabs[tab.id]?.let { holder ->
             holder.searchEngine = profile.toSearchEngine()
             proxyBridge.updateProfileSpec(profile)
             holder.lastUsedAtMs = System.currentTimeMillis()
             if (makeActive) {
-                setVisibleTab(profile.id, false)
+                setVisibleTab(tab.id, false)
             }
             return
         }
 
         if (makeActive) {
-            currentVisibleTabId = profile.id
+            currentVisibleTabId = tab.id
             isGridVisible = false
             proxyBridge.setActiveContextId(profile.contextId)
         }
@@ -511,13 +542,13 @@ class GeckoEngineManager(
         // Despertar una pestaña dormida: sesión nueva con su modo
         // desktop y, si Gecko entregó estado, restauración de historial
         // y scroll en vez de cargar solo la URL guardada.
-        val suspended = suspendedTabs.remove(profile.id)
+        val suspended = suspendedTabs.remove(tab.id)
         val session = buildSession(
             profile,
-            desktopMode = suspended?.desktopMode ?: false
+            desktopMode = suspended?.desktopMode ?: tab.desktopMode
         )
-        addLiveTab(profile, activityContext, session)
-        listener.onTabLive(profile.id)
+        addLiveTab(profile, tab.id, activityContext, session)
+        listener.onTabLive(tab.id)
 
         // Load saved URL only after proxy_router & privacy WebExtension is
         // installed; proxy profiles fail closed if installation failed.
@@ -528,18 +559,18 @@ class GeckoEngineManager(
             restoreStateFailClosed(
                 session = session,
                 contextId = profile.contextId,
-                url = profile.currentUrl,
+                url = tab.url,
                 sessionState = sessionState,
                 requiresProxy = profile.toProxyConfig().requiresProxy,
-                stillValid = { liveTabs[profile.id]?.session === session }
+                stillValid = { liveTabs[tab.id]?.session === session }
             )
         } else {
             loadUriFailClosed(
                 session = session,
                 contextId = profile.contextId,
-                url = profile.currentUrl,
+                url = tab.url,
                 requiresProxy = profile.toProxyConfig().requiresProxy,
-                stillValid = { liveTabs.containsKey(profile.id) }
+                stillValid = { liveTabs.containsKey(tab.id) }
             )
         }
         applyVisibility()
@@ -568,6 +599,7 @@ class GeckoEngineManager(
 
     private fun addLiveTab(
         profile: TabProfileEntity,
+        tabId: String,
         activityContext: Context,
         session: GeckoSession
     ): LiveTabHolder {
@@ -575,8 +607,8 @@ class GeckoEngineManager(
         // tab that already has one. The orphaned first session kept
         // loading the same page with nobody able to close it, which is
         // what crashed the automatic child-tab path (2026-12-24).
-        liveTabs[profile.id]?.let { existing ->
-            Log.w(TAG, "addLiveTab: ${profile.id} ya tiene sesión viva; se reutiliza")
+        liveTabs[tabId]?.let { existing ->
+            Log.w(TAG, "addLiveTab: $tabId ya tiene sesión viva; se reutiliza")
             return existing
         }
         // Ensure runtime is initialized and WebExtension installed before opening session
@@ -584,7 +616,7 @@ class GeckoEngineManager(
         proxyBridge.registerSession(session, profile)
         session.open(rt)
 
-        val shouldShow = !isGridVisible && profile.id == currentVisibleTabId
+        val shouldShow = !isGridVisible && tabId == currentVisibleTabId
         val geckoView = GeckoView(activityContext).apply {
             setBackgroundColor(0xFF17171A.toInt())
             setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
@@ -593,13 +625,13 @@ class GeckoEngineManager(
         }
 
         val holder = LiveTabHolder(
-            tabId = profile.id,
+            tabId = tabId,
             contextId = profile.contextId,
             session = session,
             geckoView = geckoView,
             searchEngine = profile.toSearchEngine()
         )
-        liveTabs[profile.id] = holder
+        liveTabs[tabId] = holder
 
         containerLayout?.let { container ->
             container.addView(
@@ -977,6 +1009,73 @@ class GeckoEngineManager(
                 { _ -> onGeckoCleared?.invoke() }
             )
         }
+    }
+
+    /**
+     * Libera el motor para el siguiente perfil (Paso 2): cierra y
+     * desregistra TODAS las sesiones de las pestañas del perfil
+     * (`tabIds`), vivas y dormidas, sin borrar su almacenamiento.
+     * El [GeckoRuntime] singleton NO se destruye: solo se cierran sus
+     * sesiones y vistas, como ya hacía `closeTabSession` por pestaña.
+     *
+     * `clearContextStorage = false` (el cierre normal / botón stop):
+     * el storage del contenedor queda intacto para restaurar el
+     * perfil después; solo se borra el storage de su `contextId`
+     * cuando `clearContextStorage = true` Y ninguna otra sesión viva
+     * o dormida sigue usando ese contexto (borrado explícito).
+     * Devuelve cuántas sesiones se cerraron.
+     */
+    fun closeProfileSessions(
+        tabIds: List<String>,
+        contextId: String,
+        clearContextStorage: Boolean = false,
+        hasRemainingProfiles: Boolean = true,
+        onGeckoCleared: (() -> Unit)? = null
+    ): Int {
+        var closed = 0
+        tabIds.forEach { tabId ->
+            suspendedTabs.remove(tabId)
+            val holder = liveTabs.remove(tabId) ?: return@forEach
+            proxyBridge.unregisterSession(holder.session, holder.contextId, wipeRules = false)
+            containerLayout?.removeView(holder.geckoView)
+            holder.geckoView.releaseSession()
+            holder.session.close()
+            closed++
+        }
+        // Red de seguridad: cualquier otra sesión viva del mismo
+        // contexto (pestaña que no estaba en la lista) también se
+        // cierra, para no dejar el motor ocupado por ese perfil.
+        liveTabs.values.filter { it.contextId == contextId }.map { it.tabId }.forEach { tabId ->
+            val holder = liveTabs.remove(tabId) ?: return@forEach
+            proxyBridge.unregisterSession(holder.session, holder.contextId, wipeRules = false)
+            containerLayout?.removeView(holder.geckoView)
+            holder.geckoView.releaseSession()
+            holder.session.close()
+            closed++
+        }
+        suspendedTabs.entries.removeAll { it.value.contextId == contextId }
+        if (currentVisibleTabId != null && currentVisibleTabId in tabIds) {
+            currentVisibleTabId = null
+            isGridVisible = true
+        }
+        applyVisibility()
+        val contextStillUsed = liveTabs.values.any { it.contextId == contextId } ||
+            suspendedTabs.values.any { it.contextId == contextId }
+        if (clearContextStorage && !contextStillUsed) {
+            runtime.storageController.clearDataForSessionContext(contextId)
+            val flags = if (hasRemainingProfiles) {
+                StorageController.ClearFlags.ALL_CACHES
+            } else {
+                StorageController.ClearFlags.ALL
+            }
+            runtime.storageController.clearData(flags).accept(
+                { onGeckoCleared?.invoke() },
+                { _ -> onGeckoCleared?.invoke() }
+            )
+        } else {
+            onGeckoCleared?.invoke()
+        }
+        return closed
     }
 
     fun clearContextStorageOnly(

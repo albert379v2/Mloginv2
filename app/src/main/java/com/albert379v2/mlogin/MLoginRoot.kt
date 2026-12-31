@@ -668,20 +668,26 @@ internal fun MLoginRoot(
                 tab = tab,
                 onDismiss = { viewModel.dismissCloseTabConfirmation() },
                 onCloseAndKeepData = {
-                    viewModel.confirmCloseTab(tab.id, wipeData = false) { closed, hasRemaining, _ ->
-                        engineManager.closeTabSession(
-                            tabId = closed.id,
+                    // Botón stop (Paso 2): guardar en silencio y
+                    // liberar el motor SIN borrar el storage del
+                    // perfil, para restaurarlo después.
+                    viewModel.stopProfile(tab.id) { snapshot ->
+                        engineManager.closeProfileSessions(
+                            tabIds = snapshot.tabIds,
+                            contextId = snapshot.contextId,
                             clearContextStorage = false,
-                            hasRemainingProfiles = hasRemaining
+                            hasRemainingProfiles = true
                         )
                     }
                 },
                 onCloseAndWipeData = {
-                    viewModel.confirmCloseTab(tab.id, wipeData = true) { closed, hasRemaining, contextStillUsed ->
-                        // Child tabs share the source contextId: only wipe
-                        // the context when no sibling profile still uses it.
-                        engineManager.closeTabSession(
-                            tabId = closed.id,
+                    viewModel.confirmCloseTab(tab.id, wipeData = true) { closed, hasRemaining, contextStillUsed, tabIds ->
+                        // Solo se borra el contexto cuando ningún otro
+                        // perfil (heredado de la migración v15) sigue
+                        // usándolo.
+                        engineManager.closeProfileSessions(
+                            tabIds = tabIds,
+                            contextId = closed.contextId,
                             clearContextStorage = !contextStillUsed,
                             hasRemainingProfiles = hasRemaining
                         ) {
@@ -742,9 +748,13 @@ internal fun MLoginRoot(
                 onDismiss = { onContextMenuFinished(request) },
                 onOpenInChildTab = { uri ->
                     onContextMenuFinished(request)
+                    val sourceProfile =
+                        uiState.openTabs.firstOrNull { it.id == request.tabId }
                     viewModel.openChildTab(request.tabId, uri) { child ->
-                        if (child != null) {
-                            engineManager.ensureTabSession(child, activity, makeActive = true)
+                        if (child != null && sourceProfile != null) {
+                            engineManager.ensureTabSession(
+                                sourceProfile, child, activity, makeActive = true
+                            )
                             engineManager.setVisibleTab(child.id, false)
                         }
                     }
