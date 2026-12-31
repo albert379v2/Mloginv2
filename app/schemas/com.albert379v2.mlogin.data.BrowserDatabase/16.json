@@ -336,12 +336,12 @@
         "indices": [
           {
             "name": "index_profiles_contextId",
-            "unique": true,
+            "unique": false,
             "columnNames": [
               "contextId"
             ],
             "orders": [],
-            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_profiles_contextId` ON `${TABLE_NAME}` (`contextId`)"
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_profiles_contextId` ON `${TABLE_NAME}` (`contextId`)"
           }
         ]
       },

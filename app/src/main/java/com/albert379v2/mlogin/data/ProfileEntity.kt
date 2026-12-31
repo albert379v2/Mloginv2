@@ -28,7 +28,15 @@ import androidx.room.PrimaryKey
  */
 @Entity(
     tableName = "profiles",
-    indices = [Index(value = ["contextId"], unique = true)]
+    // Índice NO único (Paso 1): el modelo transitorio todavía crea una
+    // fila de perfil por pestaña hija (createChildTab) y las hijas
+    // COMPARTEN el contextId del origen. Con unique=true, el upsert
+    // REPLACE de la hija borraba en silencio la fila del perfil origen
+    // (y en cascada su pestaña), lo que rompía historial, marcadores y
+    // sesiones de los tests de contenedor. En el Paso 2, cuando la hija
+    // pase a ser una TabEntity dentro del perfil origen, el índice
+    // vuelve a ser único: un contextId = un perfil.
+    indices = [Index(value = ["contextId"], unique = false)]
 )
 data class ProfileEntity(
     @PrimaryKey val id: String,

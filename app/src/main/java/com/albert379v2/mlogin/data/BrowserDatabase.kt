@@ -391,8 +391,11 @@ abstract class BrowserDatabase : RoomDatabase() {
                         "`snapshotUpdatedAt` INTEGER NOT NULL, " +
                         "PRIMARY KEY(`id`))"
                 )
+                // Índice NO único (ver ProfileEntity): el modelo
+                // transitorio del Paso 1 comparte contextId entre el
+                // perfil origen y sus pestañas hijas.
                 db.execSQL(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                    "CREATE INDEX IF NOT EXISTS " +
                         "`index_profiles_contextId` ON `profiles` (`contextId`)"
                 )
                 // Copia 1:1 sin slotNumber, currentUrl, pageTitle ni

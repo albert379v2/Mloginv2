@@ -1,9 +1,8 @@
 package com.albert379v2.mlogin.data
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -34,10 +33,11 @@ interface TabDao {
     @Query("SELECT COUNT(*) FROM tabs WHERE profileId = :profileId")
     suspend fun countTabsForProfile(profileId: String): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // @Upsert, no REPLACE (mismo motivo que ProfileDao.upsert).
+    @Upsert
     suspend fun upsert(tab: TabEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(tabs: List<TabEntity>)
 
     /**

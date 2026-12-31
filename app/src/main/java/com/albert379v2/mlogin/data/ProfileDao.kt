@@ -1,10 +1,9 @@
 package com.albert379v2.mlogin.data
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -56,7 +55,11 @@ interface ProfileDao {
     @Query("SELECT COUNT(*) FROM profiles")
     suspend fun countAllProfiles(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // @Upsert, no REPLACE: REPLACE borra la fila y la reinserta, y el
+    // borrado dispara el CASCADE de `tabs` (se perderían las demás
+    // pestañas del perfil al re-persistir uno existente). @Upsert
+    // actualiza en su sitio si la PK ya existe, o inserta si es nueva.
+    @Upsert
     suspend fun upsert(profile: ProfileEntity)
 
     // --- Partial updates -------------------------------------------------

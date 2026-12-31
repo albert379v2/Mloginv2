@@ -437,6 +437,102 @@ class BrowserDatabaseMigrationTest {
                 "`title` TEXT NOT NULL, `visitedAt` INTEGER NOT NULL, " +
                 "`visitCount` INTEGER NOT NULL)"
         )
+        // Una base v15 REAL ya tiene todas estas tablas e índices: las
+        // crearon las migraciones 4->5 (historial), 5->6 (permisos),
+        // 6->7 (banco de proxies), 9->10 (marcadores y sesiones) y
+        // 10->11 (plantillas). El fixture solo creaba tab_profiles +
+        // history_entries (sin índices), así que al abrir la base Room
+        // no encontraba 5 tablas ni los índices de historial y fallaba
+        // la validación de esquema con IllegalStateException
+        // ("Room cannot verify the data integrity") antes de correr la
+        // migración 15->16. Se reproducen aquí con el SQL exacto de
+        // esas migraciones.
+        raw.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                "`index_history_entries_contextId_url` " +
+                "ON `history_entries` (`contextId`, `url`)"
+        )
+        raw.execSQL(
+            "CREATE INDEX IF NOT EXISTS " +
+                "`index_history_entries_contextId_visitedAt` " +
+                "ON `history_entries` (`contextId`, `visitedAt`)"
+        )
+        raw.execSQL(
+            "CREATE TABLE IF NOT EXISTS `site_permissions` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`contextId` TEXT NOT NULL, `origin` TEXT NOT NULL, " +
+                "`permission` TEXT NOT NULL, `allowed` INTEGER NOT NULL, " +
+                "`updatedAt` INTEGER NOT NULL)"
+        )
+        raw.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                "`index_site_permissions_contextId_origin_permission` " +
+                "ON `site_permissions` (`contextId`, `origin`, `permission`)"
+        )
+        raw.execSQL(
+            "CREATE TABLE IF NOT EXISTS `saved_proxies` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`label` TEXT NOT NULL, `proxyType` TEXT NOT NULL, " +
+                "`host` TEXT NOT NULL, `port` INTEGER NOT NULL, " +
+                "`username` TEXT NOT NULL, `password` TEXT NOT NULL, " +
+                "`createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)"
+        )
+        raw.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                "`index_saved_proxies_proxyType_host_port_username` " +
+                "ON `saved_proxies` (`proxyType`, `host`, `port`, `username`)"
+        )
+        raw.execSQL(
+            "CREATE TABLE IF NOT EXISTS `bookmarks` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`contextId` TEXT NOT NULL, `url` TEXT NOT NULL, " +
+                "`title` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)"
+        )
+        raw.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                "`index_bookmarks_contextId_url` " +
+                "ON `bookmarks` (`contextId`, `url`)"
+        )
+        raw.execSQL(
+            "CREATE INDEX IF NOT EXISTS " +
+                "`index_bookmarks_contextId_createdAt` " +
+                "ON `bookmarks` (`contextId`, `createdAt`)"
+        )
+        raw.execSQL(
+            "CREATE TABLE IF NOT EXISTS `profile_sessions` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`contextId` TEXT NOT NULL, `url` TEXT NOT NULL, " +
+                "`title` TEXT NOT NULL, `closedAt` INTEGER NOT NULL)"
+        )
+        raw.execSQL(
+            "CREATE INDEX IF NOT EXISTS " +
+                "`index_profile_sessions_contextId_closedAt` " +
+                "ON `profile_sessions` (`contextId`, `closedAt`)"
+        )
+        raw.execSQL(
+            "CREATE TABLE IF NOT EXISTS `profile_templates` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`name` TEXT NOT NULL, `namePattern` TEXT NOT NULL, " +
+                "`devicePreset` TEXT NOT NULL, " +
+                "`customUserAgent` TEXT NOT NULL, " +
+                "`localeCode` TEXT NOT NULL, " +
+                "`timezoneOverride` TEXT NOT NULL, " +
+                "`isIncognito` INTEGER NOT NULL, " +
+                "`antiFingerprint` INTEGER NOT NULL, " +
+                "`blockWebRtc` INTEGER NOT NULL, " +
+                "`note` TEXT NOT NULL, `folderName` TEXT NOT NULL, " +
+                "`tagsCsv` TEXT NOT NULL, `statusLabel` TEXT NOT NULL, " +
+                "`startUrl` TEXT NOT NULL, `searchEngine` TEXT NOT NULL, " +
+                "`saveHistory` INTEGER NOT NULL, " +
+                "`proxyAssignmentMode` TEXT NOT NULL, " +
+                "`sameProxyId` INTEGER NOT NULL, " +
+                "`createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)"
+        )
+        raw.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                "`index_profile_templates_name` " +
+                "ON `profile_templates` (`name`)"
+        )
         raw.execSQL(
             "INSERT INTO tab_profiles ($v15Columns) VALUES (" +
                 "'tab-1', 1, 'Perfil MX', 'https://example.com/a', 'Example A', " +
