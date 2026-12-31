@@ -38,7 +38,7 @@ class ExampleRobolectricTest {
             .build()
         storageManager = ProfileStorageManager(context)
         storageManager.profilesRootDir.deleteRecursively()
-        repository = TabProfileRepository(db.tabProfileDao(), storageManager, db.historyDao())
+        repository = TabProfileRepository(db.profileDao(), db.tabDao(), storageManager, db.historyDao())
     }
 
     @After
@@ -90,8 +90,8 @@ class ExampleRobolectricTest {
             )
         )
 
-        val fetched1 = db.tabProfileDao().getProfileById(tab1.id)!!
-        val fetched2 = db.tabProfileDao().getProfileById(tab2.id)!!
+        val fetched1 = repository.getProfileById(tab1.id)!!
+        val fetched2 = repository.getProfileById(tab2.id)!!
 
         assertEquals("Cuenta VIP", fetched1.label)
         assertEquals(ProxyType.SOCKS5, fetched1.toProxyConfig().type)
@@ -102,12 +102,12 @@ class ExampleRobolectricTest {
         // Close tab 1 keeping data
         repository.closeTab(tab1.id, wipeData = false)
         assertTrue(storageManager.getProfileDirectory(tab1.profileDirName).exists())
-        assertFalse(db.tabProfileDao().getProfileById(tab1.id)!!.isOpen)
+        assertFalse(repository.getProfileById(tab1.id)!!.isOpen)
 
         // Close tab 2 wiping data
         repository.closeTab(tab2.id, wipeData = true)
         assertFalse(storageManager.getProfileDirectory(tab2.profileDirName).exists())
-        assertNull(db.tabProfileDao().getProfileById(tab2.id))
+        assertNull(repository.getProfileById(tab2.id))
     }
 
     @Test

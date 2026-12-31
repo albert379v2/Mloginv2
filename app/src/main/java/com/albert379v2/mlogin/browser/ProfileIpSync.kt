@@ -33,6 +33,10 @@ data class IpSyncResolution(
     val geoLatitude: Double? = null,
     val geoLongitude: Double? = null,
     val geoCityName: String? = null,
+    // IP y país detectados en la salida (v16: se guardan en el perfil
+    // para saber si el autollenado está fresco). Null = no actualizar.
+    val detectedIp: String? = null,
+    val detectedCountryCode: String? = null,
     val summary: String = ""
 ) {
     val hasUpdates: Boolean
@@ -143,6 +147,8 @@ object ProfileIpSyncRules {
             geoLatitude = if (hasCoords) detected.latitude else null,
             geoLongitude = if (hasCoords) detected.longitude else null,
             geoCityName = cityLabel,
+            detectedIp = detected.ip.takeIf { it.isNotBlank() },
+            detectedCountryCode = detected.countryCode.takeIf { it.isNotBlank() },
             summary = summaryParts.joinToString(" · ")
         )
     }

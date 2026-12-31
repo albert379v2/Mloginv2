@@ -42,7 +42,8 @@ class ProfileLibraryTest {
         storageManager = ProfileStorageManager(context)
         storageManager.profilesRootDir.deleteRecursively()
         repository = TabProfileRepository(
-            db.tabProfileDao(),
+            db.profileDao(),
+            db.tabDao(),
             storageManager,
             db.historyDao(),
             db.sitePermissionDao(),

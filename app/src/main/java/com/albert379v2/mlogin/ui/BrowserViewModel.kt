@@ -70,7 +70,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val database = BrowserDatabase.getInstance(application)
     private val storageManager = ProfileStorageManager(application)
     val repository = TabProfileRepository(
-        database.tabProfileDao(),
+        database.profileDao(),
+        database.tabDao(),
         storageManager,
         database.historyDao(),
         database.sitePermissionDao(),
@@ -584,7 +585,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             localeCode = resolution.localeCode,
             geoLatitude = resolution.geoLatitude,
             geoLongitude = resolution.geoLongitude,
-            geoCityName = resolution.geoCityName
+            geoCityName = resolution.geoCityName,
+            detectedIp = resolution.detectedIp,
+            detectedCountryCode = resolution.detectedCountryCode
         ) ?: profile
         if (resolution.summary.isNotBlank()) {
             statusMessageFlow.value = "Perfil sincronizado: ${resolution.summary}"

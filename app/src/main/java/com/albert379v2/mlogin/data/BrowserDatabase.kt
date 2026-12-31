@@ -23,7 +23,7 @@ object DatabaseErrorRules {
 }
 
 /**
- * Base de datos de perfiles. La versión actual es la 11 y las migraciones
+ * Base de datos de perfiles. La versión actual es la 16 y las migraciones
  * conocidas cubren 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> 10 -> 11 (la 2 fue la primera
  * versión en el repo; la 5 agregó history_entries, historial por
  * contenedor, la 6 site_permissions, decisiones de permisos por
@@ -32,20 +32,25 @@ object DatabaseErrorRules {
  * estado y fijado por perfil, la 9 el editor por secciones: nota,
  * URL de inicio, buscador y guardar historial por perfil, la 10 los
  * marcadores y las sesiones anteriores por contenedor, y la 11 las
- * plantillas de perfil para crear en lote).
+ * plantillas de perfil para crear en lote). La 12 agregó geolocalización
+ * por perfil, la 13 el idioma basado en IP, la 14 los ajustes de Hardware
+ * estilo GoLogin, la 15 la zona horaria basada en IP, y la 16 el modelo
+ * de perfiles estilo GoLogin: la tabla `tab_profiles` (pestaña = perfil)
+ * se divide en `profiles` (identidad) + `tabs` (pestañas normales dentro
+ * del perfil), una pestaña migrada por cada perfil viejo.
  *
  * NO se usa fallback destructivo: si un salto de esquema no tiene migración,
  * Room lanza IllegalStateException al abrir y los datos quedan intactos en
  * disco. La UI muestra ese error en vez de borrar perfiles y proxies.
  *
- * Cómo agregar la próxima migración (p. ej. 11 -> 12):
- * 1. Cambia la entidad y sube `version` a 12.
- * 2. Escribe MIGRATION_11_12 con el SQL que transforma el esquema 11 en el 12
+ * Cómo agregar la próxima migración (p. ej. 16 -> 17):
+ * 1. Cambia la entidad y sube `version` a 17.
+ * 2. Escribe MIGRATION_16_17 con el SQL que transforma el esquema 16 en el 17
  *    sin perder filas (ALTER TABLE ... ADD COLUMN ... DEFAULT ..., o
  *    recrear la tabla copiando datos si el cambio es mayor).
- * 3. Agrega MIGRATION_11_12 a [ALL_MIGRATIONS].
+ * 3. Agrega MIGRATION_16_17 a [ALL_MIGRATIONS].
  * 4. Compila: Room exporta el esquema nuevo a
- *    app/schemas/com.albert379v2.mlogin.data.BrowserDatabase/12.json. El CI lo commitea
+ *    app/schemas/com.albert379v2.mlogin.data.BrowserDatabase/17.json. El CI lo commitea
  *    automáticamente tras mergear a main (PR #14); no hay que compilar
  *    localmente.
  * 5. Agrega un caso en BrowserDatabaseMigrationTest que abra una base de la
@@ -53,7 +58,8 @@ object DatabaseErrorRules {
  */
 @Database(
     entities = [
-        TabProfileEntity::class,
+        ProfileEntity::class,
+        TabEntity::class,
         HistoryEntryEntity::class,
         SitePermissionEntity::class,
         SavedProxyEntity::class,
@@ -61,11 +67,12 @@ object DatabaseErrorRules {
         ProfileSessionEntity::class,
         ProfileTemplateEntity::class
     ],
-    version = 15,
+    version = 16,
     exportSchema = true
 )
 abstract class BrowserDatabase : RoomDatabase() {
-    abstract fun tabProfileDao(): TabProfileDao
+    abstract fun profileDao(): ProfileDao
+    abstract fun tabDao(): TabDao
     abstract fun historyDao(): HistoryDao
     abstract fun sitePermissionDao(): SitePermissionDao
     abstract fun proxyBankDao(): ProxyBankDao
@@ -322,13 +329,184 @@ abstract class BrowserDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Rediseño Paso 1 (REDISENO.md §2.3): pestaña = perfil se
+                // divide en perfil (identidad) + pestañas normales dentro.
+                // Cada fila vieja aporta un perfil y exactamente una
+                // pestaña con su URL/título actuales. Ningún perfil queda
+                // activo tras migrar: el usuario lo lanza a mano desde la
+                // lista de perfiles. Los conteos se verifican ANTES del
+                // DROP: si algo no cuadra, la migración falla y la
+                // transacción de Room revierte sin tocar tab_profiles.
+                val originalCount = countRows(db, "tab_profiles")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `profiles` (" +
+                        "`id` TEXT NOT NULL, `label` TEXT NOT NULL, " +
+                        "`contextId` TEXT NOT NULL, " +
+                        "`profileDirName` TEXT NOT NULL, " +
+                        "`proxyType` TEXT NOT NULL, `proxyHost` TEXT NOT NULL, " +
+                        "`proxyPort` INTEGER NOT NULL, " +
+                        "`proxyUsername` TEXT NOT NULL, " +
+                        "`proxyPassword` TEXT NOT NULL, " +
+                        "`isIncognito` INTEGER NOT NULL, " +
+                        "`devicePreset` TEXT NOT NULL, " +
+                        "`customUserAgent` TEXT NOT NULL, " +
+                        "`localeCode` TEXT NOT NULL, " +
+                        "`timezoneOverride` TEXT NOT NULL, " +
+                        "`antiFingerprint` INTEGER NOT NULL, " +
+                        "`blockWebRtc` INTEGER NOT NULL, " +
+                        "`fingerprintSeed` INTEGER NOT NULL, " +
+                        "`sortOrder` INTEGER NOT NULL, " +
+                        "`lastAccessedAt` INTEGER NOT NULL, " +
+                        "`cachedHealthJson` TEXT NOT NULL, " +
+                        "`cachedHealthAt` INTEGER NOT NULL, " +
+                        "`folderName` TEXT NOT NULL, `tagsCsv` TEXT NOT NULL, " +
+                        "`statusLabel` TEXT NOT NULL, " +
+                        "`isPinned` INTEGER NOT NULL, `note` TEXT NOT NULL, " +
+                        "`startUrl` TEXT NOT NULL, " +
+                        "`searchEngine` TEXT NOT NULL, " +
+                        "`saveHistory` INTEGER NOT NULL, " +
+                        "`geoMode` TEXT NOT NULL, `geoLatitude` REAL, " +
+                        "`geoLongitude` REAL, `localeFromIp` INTEGER NOT NULL, " +
+                        "`geoSource` TEXT NOT NULL, " +
+                        "`geoCityName` TEXT NOT NULL, " +
+                        "`canvasMode` TEXT NOT NULL, " +
+                        "`webglImageMode` TEXT NOT NULL, " +
+                        "`webglMetaMode` TEXT NOT NULL, " +
+                        "`audioMode` TEXT NOT NULL, " +
+                        "`cpuCoresOverride` INTEGER NOT NULL, " +
+                        "`customWebglVendor` TEXT NOT NULL, " +
+                        "`customWebglRenderer` TEXT NOT NULL, " +
+                        "`screenWidthOverride` INTEGER NOT NULL, " +
+                        "`screenHeightOverride` INTEGER NOT NULL, " +
+                        "`pixelRatioOverride` REAL NOT NULL, " +
+                        "`timezoneFromIp` INTEGER NOT NULL, " +
+                        "`detectedIp` TEXT NOT NULL, " +
+                        "`detectedCountryCode` TEXT NOT NULL, " +
+                        "`lastIpSyncAt` INTEGER NOT NULL, " +
+                        "`lastActiveTabId` TEXT, `state` TEXT NOT NULL, " +
+                        "`snapshotVersion` INTEGER NOT NULL, " +
+                        "`snapshotUpdatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                        "`index_profiles_contextId` ON `profiles` (`contextId`)"
+                )
+                // Copia 1:1 sin slotNumber, currentUrl, pageTitle ni
+                // isOpen (eso ya no vive en el perfil). state CLOSED para
+                // todas; detectedIp/país y lastIpSyncAt llegan vacíos
+                // hasta el próximo pre-launch sync.
+                db.execSQL(
+                    "INSERT INTO profiles (" +
+                        "`id`, `label`, `contextId`, `profileDirName`, " +
+                        "`proxyType`, `proxyHost`, `proxyPort`, " +
+                        "`proxyUsername`, `proxyPassword`, `isIncognito`, " +
+                        "`devicePreset`, `customUserAgent`, `localeCode`, " +
+                        "`timezoneOverride`, `antiFingerprint`, `blockWebRtc`, " +
+                        "`fingerprintSeed`, `sortOrder`, `lastAccessedAt`, " +
+                        "`cachedHealthJson`, `cachedHealthAt`, `folderName`, " +
+                        "`tagsCsv`, `statusLabel`, `isPinned`, `note`, " +
+                        "`startUrl`, `searchEngine`, `saveHistory`, `geoMode`, " +
+                        "`geoLatitude`, `geoLongitude`, `localeFromIp`, " +
+                        "`geoSource`, `geoCityName`, `canvasMode`, " +
+                        "`webglImageMode`, `webglMetaMode`, `audioMode`, " +
+                        "`cpuCoresOverride`, `customWebglVendor`, " +
+                        "`customWebglRenderer`, `screenWidthOverride`, " +
+                        "`screenHeightOverride`, `pixelRatioOverride`, " +
+                        "`timezoneFromIp`, `detectedIp`, `detectedCountryCode`, " +
+                        "`lastIpSyncAt`, `lastActiveTabId`, `state`, " +
+                        "`snapshotVersion`, `snapshotUpdatedAt`) " +
+                        "SELECT `id`, `label`, `contextId`, `profileDirName`, " +
+                        "`proxyType`, `proxyHost`, `proxyPort`, " +
+                        "`proxyUsername`, `proxyPassword`, `isIncognito`, " +
+                        "`devicePreset`, `customUserAgent`, `localeCode`, " +
+                        "`timezoneOverride`, `antiFingerprint`, `blockWebRtc`, " +
+                        "`fingerprintSeed`, `sortOrder`, `lastAccessedAt`, " +
+                        "`cachedHealthJson`, `cachedHealthAt`, `folderName`, " +
+                        "`tagsCsv`, `statusLabel`, `isPinned`, `note`, " +
+                        "`startUrl`, `searchEngine`, `saveHistory`, `geoMode`, " +
+                        "`geoLatitude`, `geoLongitude`, `localeFromIp`, " +
+                        "`geoSource`, `geoCityName`, `canvasMode`, " +
+                        "`webglImageMode`, `webglMetaMode`, `audioMode`, " +
+                        "`cpuCoresOverride`, `customWebglVendor`, " +
+                        "`customWebglRenderer`, `screenWidthOverride`, " +
+                        "`screenHeightOverride`, `pixelRatioOverride`, " +
+                        "`timezoneFromIp`, '', '', 0, NULL, 'CLOSED', 1, 0 " +
+                        "FROM `tab_profiles`"
+                )
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `tabs` (" +
+                        "`id` TEXT NOT NULL, `profileId` TEXT NOT NULL, " +
+                        "`url` TEXT NOT NULL, `title` TEXT NOT NULL, " +
+                        "`sortOrder` INTEGER NOT NULL, " +
+                        "`isActive` INTEGER NOT NULL, " +
+                        "`desktopMode` INTEGER NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, " +
+                        "`lastAccessedAt` INTEGER NOT NULL, " +
+                        "`sessionStatePath` TEXT NOT NULL, " +
+                        "PRIMARY KEY(`id`), " +
+                        "FOREIGN KEY(`profileId`) REFERENCES `profiles`(`id`) " +
+                        "ON UPDATE NO ACTION ON DELETE CASCADE )"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_tabs_profileId` " +
+                        "ON `tabs` (`profileId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_tabs_profileId_isActive` " +
+                        "ON `tabs` (`profileId`, `isActive`)"
+                )
+                // Una pestaña por perfil viejo (id = id del perfil +
+                // "_tab", igual que ProfileEntity.tabIdFor). Si la URL
+                // estaba vacía, la URL de inicio o la home de DuckDuckGo.
+                db.execSQL(
+                    "INSERT INTO tabs (" +
+                        "`id`, `profileId`, `url`, `title`, `sortOrder`, " +
+                        "`isActive`, `desktopMode`, `createdAt`, " +
+                        "`lastAccessedAt`, `sessionStatePath`) " +
+                        "SELECT `id` || '_tab', `id`, " +
+                        "CASE WHEN `currentUrl` = '' THEN " +
+                        "CASE WHEN `startUrl` <> '' THEN `startUrl` " +
+                        "ELSE 'https://duckduckgo.com' END " +
+                        "ELSE `currentUrl` END, " +
+                        "`pageTitle`, 0, 1, 0, `lastAccessedAt`, " +
+                        "`lastAccessedAt`, '' FROM `tab_profiles`"
+                )
+                db.execSQL(
+                    "UPDATE `profiles` SET `lastActiveTabId` = `id` || '_tab'"
+                )
+
+                val profileCount = countRows(db, "profiles")
+                val tabCount = countRows(db, "tabs")
+                require(profileCount == originalCount) {
+                    "MIGRATION_15_16: perfiles migrados=$profileCount, " +
+                        "esperados=$originalCount"
+                }
+                require(tabCount == originalCount) {
+                    "MIGRATION_15_16: pestañas migradas=$tabCount, " +
+                        "esperadas=$originalCount"
+                }
+                db.execSQL("DROP TABLE `tab_profiles`")
+            }
+        }
+
+        private fun countRows(db: SupportSQLiteDatabase, table: String): Int {
+            db.query("SELECT COUNT(*) FROM `$table`").use { cursor ->
+                return if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            }
+        }
+
         /** Todas las migraciones conocidas, en orden. Sin fallback destructivo. */
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
             MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8,
             MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
             MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14,
-            MIGRATION_14_15
+            MIGRATION_14_15, MIGRATION_15_16
         )
 
         @Volatile

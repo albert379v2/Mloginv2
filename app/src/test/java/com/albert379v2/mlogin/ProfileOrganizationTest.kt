@@ -44,7 +44,7 @@ class ProfileOrganizationTest {
             .build()
         storageManager = ProfileStorageManager(context)
         storageManager.profilesRootDir.deleteRecursively()
-        repository = TabProfileRepository(db.tabProfileDao(), storageManager, db.historyDao())
+        repository = TabProfileRepository(db.profileDao(), db.tabDao(), storageManager, db.historyDao())
     }
 
     @After

@@ -43,7 +43,7 @@ class TabProfilePartialUpdatesTest {
             .build()
         storageManager = ProfileStorageManager(context)
         storageManager.profilesRootDir.deleteRecursively()
-        repository = TabProfileRepository(db.tabProfileDao(), storageManager, db.historyDao())
+        repository = TabProfileRepository(db.profileDao(), db.tabDao(), storageManager, db.historyDao())
     }
 
     @After
@@ -71,7 +71,7 @@ class TabProfilePartialUpdatesTest {
         repository.updateNavigationState(tab.id, title = "Example A")
         repository.saveCachedHealth(tab.id, """{"ok":true}""", 123456L)
 
-        val fetched = db.tabProfileDao().getProfileById(tab.id)!!
+        val fetched = repository.getProfileById(tab.id)!!
         assertEquals("Con proxy", fetched.label)
         assertEquals(ProxyType.SOCKS5, fetched.toProxyConfig().type)
         assertEquals("10.0.0.9", fetched.proxyHost)
@@ -98,7 +98,7 @@ class TabProfilePartialUpdatesTest {
         )
         repository.updateTimezoneAndLocale(tab.id, "America/New_York", null)
 
-        val fetched = db.tabProfileDao().getProfileById(tab.id)!!
+        val fetched = repository.getProfileById(tab.id)!!
         assertEquals("https://example.com/b", fetched.currentUrl)
         assertEquals("Example B", fetched.pageTitle)
         assertEquals(999L, fetched.cachedHealthAt)
@@ -112,13 +112,13 @@ class TabProfilePartialUpdatesTest {
 
         repository.updateNavigationState(tab.id, url = "https://example.com/c")
         repository.updateNavigationState(tab.id, title = "Solo título")
-        var fetched = db.tabProfileDao().getProfileById(tab.id)!!
+        var fetched = repository.getProfileById(tab.id)!!
         assertEquals("https://example.com/c", fetched.currentUrl)
         assertEquals("Solo título", fetched.pageTitle)
 
         // Blank / about:blank URLs must not erase the stored URL.
         repository.updateNavigationState(tab.id, url = "about:blank")
-        fetched = db.tabProfileDao().getProfileById(tab.id)!!
+        fetched = repository.getProfileById(tab.id)!!
         assertEquals("https://example.com/c", fetched.currentUrl)
     }
 
@@ -143,7 +143,7 @@ class TabProfilePartialUpdatesTest {
         }
         jobs.awaitAll()
 
-        val fetched = db.tabProfileDao().getProfileById(tab.id)
+        val fetched = repository.getProfileById(tab.id)
         assertNotNull(fetched)
         // Whichever writer landed last per column, no column may revert
         // to the pre-edit defaults.

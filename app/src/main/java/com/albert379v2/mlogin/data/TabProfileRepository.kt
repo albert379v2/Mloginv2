@@ -4,10 +4,22 @@ import android.graphics.Bitmap
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import java.io.File
 
+/**
+ * Repositorio de perfiles y pestañas (Paso 1 del rediseño).
+ *
+ * La persistencia ya es el modelo nuevo: `profiles` ([ProfileEntity]) +
+ * `tabs` ([TabEntity]) a través de [ProfileDao] y [TabDao]. La API pública
+ * sigue hablando el modelo de dominio transitorio [TabProfileEntity]
+ * (perfil + su pestaña activa) para no reescribir el ViewModel, la UI y
+ * el motor en este paso; el Paso 2/3 la dividirá en ProfileRepository +
+ * TabRepository (ver PASO1-NOTAS.md).
+ */
 class TabProfileRepository(
-    private val dao: TabProfileDao,
+    private val profileDao: ProfileDao,
+    private val tabDao: TabDao,
     val storageManager: ProfileStorageManager,
     private val historyDao: HistoryDao,
     // Opcional para no romper construcciones existentes en tests; la app
@@ -25,15 +37,38 @@ class TabProfileRepository(
     private val profileTemplateDao: ProfileTemplateDao? = null
 ) {
     companion object {
+        /** Pestañas abiertas a la vez (hoy = perfiles activos; en el modelo nuevo, por perfil). */
         const val MAX_OPEN_TABS = 10
+
+        /** Máximo de perfiles en total (decisión de Alberto, 2026-12-31). */
+        const val MAX_PROFILES = ProfileEntity.MAX_PROFILES
+
+        /** Máximo de pestañas dentro de un perfil. */
+        const val MAX_TABS_PER_PROFILE = ProfileEntity.MAX_TABS_PER_PROFILE
+
         const val DEFAULT_HOME_URL = "https://duckduckgo.com"
     }
 
-    val openTabs: Flow<List<TabProfileEntity>> = dao.observeOpenTabs()
-    val archivedProfiles: Flow<List<TabProfileEntity>> = dao.observeArchivedProfiles()
+    val openTabs: Flow<List<TabProfileEntity>> =
+        profileDao.observeActiveProfilesWithTabs()
+            .map { list -> list.map { TabProfileEntity.from(it) } }
+    val archivedProfiles: Flow<List<TabProfileEntity>> =
+        profileDao.observeClosedProfilesWithTabs()
+            .map { list -> list.map { TabProfileEntity.from(it) } }
+
+    /** Lee un perfil con su pestaña activa como modelo de dominio, o null. */
+    private suspend fun fetchDomain(id: String): TabProfileEntity? =
+        profileDao.getProfileWithTabsById(id)?.let { TabProfileEntity.from(it) }
+
+    /** Persiste un perfil de dominio: su fila `profiles` y su pestaña activa en `tabs`. */
+    private suspend fun persist(domain: TabProfileEntity) {
+        profileDao.upsert(domain.toProfileEntity())
+        tabDao.upsert(domain.toTabEntity())
+    }
 
     suspend fun loadExistingProfiles(): List<TabProfileEntity> {
-        val existingOpen = dao.getOpenTabsSync()
+        val existingOpen = profileDao.getActiveProfilesWithTabsSync()
+            .map { TabProfileEntity.from(it) }
         existingOpen.forEach { profile ->
             storageManager.ensureProfileDirectory(profile.profileDirName, profile.contextId)
         }
@@ -50,9 +85,17 @@ class TabProfileRepository(
         return if (created != null) listOf(created) else emptyList()
     }
 
+    /**
+     * Próximo hueco libre. `slotNumber` ya no se guarda en Room (v16): se
+     * deriva de los ids existentes (`tab_N` -> N). La carpeta en disco
+     * sigue llamándose `tab_N` para no mover nada.
+     */
     suspend fun suggestNextSlotNumber(): Int {
-        val allProfiles = dao.getAllProfilesSync()
-        val usedSlots = allProfiles.map { it.slotNumber }.toSet()
+        val allProfiles = profileDao.getAllProfilesSync()
+        val usedSlots = allProfiles
+            .map { TabProfileEntity.slotNumberForId(it.id) }
+            .filter { it > 0 }
+            .toSet()
         return (1..Int.MAX_VALUE).first { it !in usedSlots }
     }
 
@@ -67,7 +110,10 @@ class TabProfileRepository(
     }
 
     suspend fun createNewTabWithConfig(config: NewTabProfileConfig): TabProfileEntity? {
-        val openTabs = dao.getOpenTabsSync()
+        // Tope de perfiles (decisión de Alberto: 10 en total) y tope de
+        // perfiles activos (el límite histórico de 10 pestañas abiertas).
+        if (profileDao.countAllProfiles() >= MAX_PROFILES) return null
+        val openTabs = profileDao.getOpenProfilesSync()
         if (openTabs.size >= MAX_OPEN_TABS) return null
 
         val profile = profileFromConfig(
@@ -77,7 +123,7 @@ class TabProfileRepository(
             sortOrder = (openTabs.maxOfOrNull { it.sortOrder } ?: 0) + 1
         )
         storageManager.ensureProfileDirectory(profile.profileDirName, profile.contextId)
-        dao.upsert(profile)
+        persist(profile)
         return profile
     }
 
@@ -167,16 +213,22 @@ class TabProfileRepository(
      * (id, slot, thumbnail directory) are new. Returns null at the tab
      * limit; callers must then refuse the window, never reuse a tab from
      * another profile.
+     *
+     * TRANSITORIO (Paso 1): todavía crea una fila de perfil nueva que
+     * comparte `contextId` con el origen, como hacía antes. En el Paso 2
+     * esto pasa a crear una [TabEntity] dentro del perfil origen, sin
+     * identidad nueva (ver PASO1-NOTAS.md).
      */
     suspend fun createChildTab(source: TabProfileEntity, initialUrl: String): TabProfileEntity? {
-        val openTabs = dao.getOpenTabsSync()
+        if (profileDao.countAllProfiles() >= MAX_PROFILES) return null
+        val openTabs = profileDao.getOpenProfilesSync()
         if (openTabs.size >= MAX_OPEN_TABS) return null
 
         val nextSlot = suggestNextSlotNumber()
         val tabId = "tab_$nextSlot"
         // Re-read the source row: the caller may hold a stale snapshot, and
         // the child must inherit the proxy/config as currently stored.
-        val freshSource = dao.getProfileById(source.id) ?: source
+        val freshSource = fetchDomain(source.id) ?: source
         val child = freshSource.copy(
             id = tabId,
             slotNumber = nextSlot,
@@ -188,12 +240,18 @@ class TabProfileRepository(
             lastAccessedAt = System.currentTimeMillis(),
             cachedHealthJson = "",
             cachedHealthAt = 0L,
+            // Pestaña nueva: sin heredar el lastActiveTabId del origen,
+            // o su pestaña colisionaría con la del perfil origen (mismo
+            // id de pestaña). null = se deriva del id nuevo ("tab_N_tab").
+            lastActiveTabId = null,
+            snapshotVersion = 1,
+            snapshotUpdatedAt = 0L,
             // Hereda carpeta/etiquetas/estado del origen, pero no el
             // fijado: fijar es del perfil, no de cada pestaña hija.
             isPinned = false
         )
         storageManager.ensureProfileDirectory(child.profileDirName, child.contextId)
-        dao.upsert(child)
+        persist(child)
         return child
     }
 
@@ -208,8 +266,9 @@ class TabProfileRepository(
      * que sí respeta ese límite.
      */
     suspend fun cloneProfile(source: TabProfileEntity): TabProfileEntity? {
+        if (profileDao.countAllProfiles() >= MAX_PROFILES) return null
         // Re-read: el clon copia la configuración tal como está guardada.
-        val freshSource = dao.getProfileById(source.id) ?: return null
+        val freshSource = fetchDomain(source.id) ?: return null
         val nextSlot = suggestNextSlotNumber()
         val tabId = "tab_$nextSlot"
         val uniqueSuffix = java.lang.Long.toString(System.currentTimeMillis(), 36) +
@@ -237,10 +296,15 @@ class TabProfileRepository(
             lastAccessedAt = System.currentTimeMillis(),
             cachedHealthJson = "",
             cachedHealthAt = 0L,
+            // Pestaña nueva: sin heredar el lastActiveTabId del origen,
+            // o su pestaña colisionaría con la del perfil origen.
+            lastActiveTabId = null,
+            snapshotVersion = 1,
+            snapshotUpdatedAt = 0L,
             isPinned = false
         )
         storageManager.ensureProfileDirectory(clone.profileDirName, clone.contextId)
-        dao.upsert(clone)
+        persist(clone)
         return clone
     }
 
@@ -252,7 +316,7 @@ class TabProfileRepository(
         statusLabel: String,
         isPinned: Boolean
     ): TabProfileEntity? {
-        val rows = dao.updateOrganization(
+        val rows = profileDao.updateOrganization(
             id = tabId,
             folderName = ProfileOrganization.normalizeFolder(folderName),
             tagsCsv = ProfileOrganization.formatTags(tagsInput),
@@ -260,26 +324,36 @@ class TabProfileRepository(
             isPinned = isPinned
         )
         if (rows == 0) return null
-        return dao.getProfileById(tabId)
+        return fetchDomain(tabId)
     }
 
     /** True if another profile row still uses [contextId] (child tabs share it). */
     suspend fun hasOtherProfileWithContext(contextId: String, excludeTabId: String): Boolean =
-        dao.getAllProfilesSync().any { it.id != excludeTabId && it.contextId == contextId }
+        profileDao.getAllProfilesSync().any { it.id != excludeTabId && it.contextId == contextId }
 
+    /**
+     * Navegación de la pestaña activa del perfil: actualiza la fila `tabs`
+     * (URL/título) y la marca de acceso del perfil. Partial atomic UPDATE:
+     * solo las columnas de navegación cambian, así que nunca puede revertir
+     * una edición de proxy/configuración o de health concurrente.
+     */
     suspend fun updateNavigationState(
         tabId: String,
         url: String? = null,
         title: String? = null
     ) {
-        // Partial atomic UPDATE: only navigation columns change, so this
-        // can never revert a concurrent proxy/config or health write.
-        dao.updateNavigationState(
-            id = tabId,
-            url = url?.takeIf { it.isNotBlank() && it != "about:blank" },
-            title = title?.takeIf { it.isNotBlank() },
-            lastAccessedAt = System.currentTimeMillis()
-        )
+        val now = System.currentTimeMillis()
+        val withTabs = profileDao.getProfileWithTabsById(tabId) ?: return
+        val activeTab = withTabs.activeTab()
+        if (activeTab != null) {
+            tabDao.updateNavigationState(
+                id = activeTab.id,
+                url = url?.takeIf { it.isNotBlank() && it != "about:blank" },
+                title = title?.takeIf { it.isNotBlank() },
+                lastAccessedAt = now
+            )
+        }
+        profileDao.updateLastAccessedAt(id = tabId, lastAccessedAt = now)
     }
 
     suspend fun updateTabConfiguration(
@@ -287,8 +361,8 @@ class TabProfileRepository(
         label: String,
         proxyConfig: ProxyConfig
     ): TabProfileEntity? {
-        val current = dao.getProfileById(tabId) ?: return null
-        val rows = dao.updateTabConfiguration(
+        val current = fetchDomain(tabId) ?: return null
+        val rows = profileDao.updateProfileConfiguration(
             id = tabId,
             label = label.trim().ifEmpty { current.label },
             proxyType = proxyConfig.type.name,
@@ -299,15 +373,15 @@ class TabProfileRepository(
             lastAccessedAt = System.currentTimeMillis()
         )
         if (rows == 0) return null
-        return dao.getProfileById(tabId)
+        return fetchDomain(tabId)
     }
 
     suspend fun updateFullTabConfiguration(
         tabId: String,
         config: NewTabProfileConfig
     ): TabProfileEntity? {
-        val current = dao.getProfileById(tabId) ?: return null
-        val rows = dao.updateFullTabConfiguration(
+        val current = fetchDomain(tabId) ?: return null
+        val rows = profileDao.updateFullProfileConfiguration(
             id = tabId,
             label = config.label.trim().ifEmpty { current.label },
             proxyType = config.proxyConfig.type.name,
@@ -351,7 +425,7 @@ class TabProfileRepository(
             lastAccessedAt = System.currentTimeMillis()
         )
         if (rows == 0) return null
-        return dao.getProfileById(tabId)
+        return fetchDomain(tabId)
     }
 
     suspend fun updateTimezoneAndLocale(
@@ -359,35 +433,45 @@ class TabProfileRepository(
         timezoneOverride: String?,
         locale: ProfileLocale?
     ): TabProfileEntity? {
-        val rows = dao.updateTimezoneAndLocale(
+        val rows = profileDao.updateTimezoneAndLocale(
             id = tabId,
             timezoneOverride = timezoneOverride?.trim(),
             localeCode = locale?.code,
             lastAccessedAt = System.currentTimeMillis()
         )
         if (rows == 0) return null
-        return dao.getProfileById(tabId)
+        return fetchDomain(tabId)
     }
 
+    /**
+     * Campos sincronizados desde la IP de salida antes de lanzar.
+     * Además guarda la IP y el país detectados y la marca de sync
+     * ([ProfileEntity.lastIpSyncAt]); null conserva lo guardado.
+     */
     suspend fun updateIpSyncedFields(
         tabId: String,
         timezoneOverride: String?,
         localeCode: String?,
         geoLatitude: Double?,
         geoLongitude: Double?,
-        geoCityName: String?
+        geoCityName: String?,
+        detectedIp: String? = null,
+        detectedCountryCode: String? = null
     ): TabProfileEntity? {
-        val rows = dao.updateIpSyncedFields(
+        val rows = profileDao.updateIpSyncedFields(
             id = tabId,
             timezoneOverride = timezoneOverride?.trim()?.takeIf { it.isNotEmpty() },
             localeCode = localeCode?.trim()?.takeIf { it.isNotEmpty() },
             geoLatitude = geoLatitude,
             geoLongitude = geoLongitude,
             geoCityName = geoCityName?.trim(),
+            detectedIp = detectedIp?.trim()?.takeIf { it.isNotEmpty() },
+            detectedCountryCode = detectedCountryCode?.trim()?.takeIf { it.isNotEmpty() },
+            lastIpSyncAt = System.currentTimeMillis(),
             lastAccessedAt = System.currentTimeMillis()
         )
         if (rows == 0) return null
-        return dao.getProfileById(tabId)
+        return fetchDomain(tabId)
     }
 
     suspend fun saveCachedHealth(
@@ -395,15 +479,15 @@ class TabProfileRepository(
         healthJson: String,
         checkedAtMillis: Long
     ): TabProfileEntity? {
-        val rows = dao.updateCachedHealth(tabId, healthJson, checkedAtMillis)
+        val rows = profileDao.updateCachedHealth(tabId, healthJson, checkedAtMillis)
         if (rows == 0) return null
-        return dao.getProfileById(tabId)
+        return fetchDomain(tabId)
     }
 
-    suspend fun getProfileById(tabId: String): TabProfileEntity? = dao.getProfileById(tabId)
+    suspend fun getProfileById(tabId: String): TabProfileEntity? = fetchDomain(tabId)
 
     suspend fun closeTab(tabId: String, wipeData: Boolean): TabProfileEntity? {
-        val profile = dao.getProfileById(tabId) ?: return null
+        val profile = fetchDomain(tabId) ?: return null
         if (wipeData) {
             // El historial es del contenedor: solo se borra si ninguna
             // pestaña hermana sigue usando ese contextId. Marcadores y
@@ -414,42 +498,46 @@ class TabProfileRepository(
                 bookmarkDao?.deleteByContext(profile.contextId)
                 profileSessionDao?.deleteByContext(profile.contextId)
             }
-            dao.deleteById(tabId)
+            profileDao.deleteById(tabId)
             storageManager.deleteProfileDirectory(profile.profileDirName)
         } else {
             // Archivar guarda una instantánea de sesión anterior (página
             // principal recordada), salvo que guardar historial esté
             // apagado en el perfil.
             recordSessionSnapshot(profile)
-            dao.updateIsOpen(tabId, isOpen = false, lastAccessedAt = System.currentTimeMillis())
+            profileDao.updateProfileState(
+                tabId,
+                state = ProfileEntity.STATE_CLOSED,
+                lastAccessedAt = System.currentTimeMillis()
+            )
         }
         return profile
     }
 
     suspend fun restoreArchivedProfile(tabId: String): TabProfileEntity? {
-        if (dao.countOpenTabs() >= MAX_OPEN_TABS) return null
-        val profile = dao.getProfileById(tabId) ?: return null
-        val openTabs = dao.getOpenTabsSync()
-        val rows = dao.restoreProfile(
+        if (profileDao.countActiveProfiles() >= MAX_OPEN_TABS) return null
+        val profile = fetchDomain(tabId) ?: return null
+        val openTabs = profileDao.getOpenProfilesSync()
+        val rows = profileDao.restoreProfile(
             id = tabId,
             sortOrder = (openTabs.maxOfOrNull { it.sortOrder } ?: 0) + 1,
             lastAccessedAt = System.currentTimeMillis()
         )
         if (rows == 0) return null
-        val restored = dao.getProfileById(tabId) ?: return null
+        val restored = fetchDomain(tabId) ?: return null
         storageManager.ensureProfileDirectory(restored.profileDirName, restored.contextId)
         return restored
     }
 
     suspend fun deleteArchivedProfile(tabId: String): TabProfileEntity? {
-        val profile = dao.getProfileById(tabId) ?: return null
+        val profile = fetchDomain(tabId) ?: return null
         if (!hasOtherProfileWithContext(profile.contextId, profile.id)) {
             historyDao.deleteByContext(profile.contextId)
             sitePermissionDao?.deleteByContext(profile.contextId)
             bookmarkDao?.deleteByContext(profile.contextId)
             profileSessionDao?.deleteByContext(profile.contextId)
         }
-        dao.deleteById(tabId)
+        profileDao.deleteById(tabId)
         storageManager.deleteProfileDirectory(profile.profileDirName)
         return profile
     }
@@ -461,14 +549,14 @@ class TabProfileRepository(
         storageManager.loadThumbnail(profileDirName)
 
     suspend fun renameTab(tabId: String, newLabel: String): TabProfileEntity? {
-        val current = dao.getProfileById(tabId) ?: return null
-        val rows = dao.updateLabel(
+        val current = fetchDomain(tabId) ?: return null
+        val rows = profileDao.updateLabel(
             id = tabId,
             label = newLabel.trim().ifEmpty { current.label },
             lastAccessedAt = System.currentTimeMillis()
         )
         if (rows == 0) return null
-        return dao.getProfileById(tabId)
+        return fetchDomain(tabId)
     }
 
     suspend fun clearTabTransientFiles(profileDirName: String, contextId: String) {
@@ -494,7 +582,7 @@ class TabProfileRepository(
      */
     suspend fun recordHistoryVisit(tabId: String, url: String) {
         if (!HistoryRules.isRecordableUrl(url)) return
-        val profile = dao.getProfileById(tabId) ?: return
+        val profile = fetchDomain(tabId) ?: return
         // Interruptor del editor: apagado = no se registra nada nuevo.
         // El historial anterior no se borra; eso sigue siendo la acción
         // explícita de la pantalla de historial.
@@ -526,7 +614,7 @@ class TabProfileRepository(
 
     suspend fun updateHistoryTitle(tabId: String, url: String, title: String) {
         if (!HistoryRules.isRecordableUrl(url) || title.isBlank()) return
-        val profile = dao.getProfileById(tabId) ?: return
+        val profile = fetchDomain(tabId) ?: return
         if (!profile.saveHistory) return
         historyDao.updateTitle(profile.contextId, url, title.trim())
     }
@@ -571,7 +659,7 @@ class TabProfileRepository(
     suspend fun addBookmark(tabId: String, url: String, title: String): Boolean {
         val bookmarks = bookmarkDao ?: return false
         if (!ProfileLibraryRules.isBookmarkableUrl(url)) return false
-        val profile = dao.getProfileById(tabId) ?: return false
+        val profile = fetchDomain(tabId) ?: return false
         return bookmarks.insert(
             BookmarkEntity(
                 contextId = profile.contextId,
@@ -667,7 +755,7 @@ class TabProfileRepository(
         sitePermissionDao?.deleteByContext(contextId) ?: 0
 
     suspend fun getAllContextIds(): Set<String> =
-        dao.getAllProfilesSync().map { it.contextId }.toSet()
+        profileDao.getAllProfilesSync().map { it.contextId }.toSet()
 
     suspend fun purgeContextDiskArtifacts(
         targetContextId: String?,
@@ -799,7 +887,7 @@ class TabProfileRepository(
     ): ProfileTemplateEntity? {
         // Re-read: la plantilla copia la configuración tal como está
         // guardada, no una foto vieja de la lista.
-        val fresh = dao.getProfileById(profile.id) ?: return null
+        val fresh = fetchDomain(profile.id) ?: return null
         return saveTemplate(
             ProfileTemplateRules.templateFromProfile(fresh, templateName)
         )
@@ -836,7 +924,7 @@ class TabProfileRepository(
         require(assignments.size <= ProfileTemplateRules.MAX_BATCH_SIZE) {
             "Máximo ${ProfileTemplateRules.MAX_BATCH_SIZE} perfiles por lote."
         }
-        val usedSeeds = dao.getAllProfilesSync()
+        val usedSeeds = profileDao.getAllProfilesSync()
             .map { it.fingerprintSeed }
             .toMutableSet()
         val created = mutableListOf<String>()
@@ -882,7 +970,7 @@ class TabProfileRepository(
                 profile.profileDirName,
                 profile.contextId
             )
-            dao.upsert(profile)
+            persist(profile)
             created += profile.label
             onProgress(created.size, assignments.size, profile.label)
         }

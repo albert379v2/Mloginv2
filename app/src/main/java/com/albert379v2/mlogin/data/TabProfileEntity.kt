@@ -1,33 +1,25 @@
 package com.albert379v2.mlogin.data
 
-import androidx.room.Entity
-import androidx.room.PrimaryKey
-
-enum class GeolocationMode(val displayName: String) {
-    PROMPT("Preguntar"),
-    ALLOW("Permitir"),
-    BLOCK("Bloquear");
-
-    companion object {
-        fun fromString(value: String): GeolocationMode =
-            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: PROMPT
-    }
-}
-
-enum class GeolocationSource(val displayName: String) {
-    IP_BASED("Basada en IP"),
-    CUSTOM("Manual"),
-    LOCATION("Ubicación");
-
-    companion object {
-        fun fromString(value: String): GeolocationSource =
-            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: IP_BASED
-    }
-}
-
-@Entity(tableName = "tab_profiles")
+/**
+ * Modelo de dominio transitorio (Paso 1 del rediseño, REDISENO.md §2).
+ *
+ * YA NO es una entidad Room: las tablas son `profiles` ([ProfileEntity]) y
+ * `tabs` ([TabEntity]). Esta clase es la vista "perfil + su pestaña activa"
+ * que usan hoy el ViewModel, la UI, el motor Gecko y los tests, para que el
+ * Paso 1 no obligue a reescribirlos todos a la vez.
+ *
+ * - `currentUrl` / `pageTitle` viven en la pestaña activa ([TabEntity]).
+ * - `isOpen` es una vista de `ProfileEntity.state` (ACTIVE = abierto).
+ * - `slotNumber` se deriva del id (`tab_N` -> N); ya no se guarda en Room.
+ *   La carpeta en disco sigue llamándose `tab_N` para no mover nada.
+ *
+ * Conversiones: [toProfileEntity] / [toTabEntity] para persistir, y
+ * [from] para reconstruir desde Room. En el Paso 2/3 este adaptador se
+ * elimina y el ViewModel/UI pasan a usar [ProfileEntity] + [TabEntity]
+ * directamente (ver PASO1-NOTAS.md).
+ */
 data class TabProfileEntity(
-    @PrimaryKey val id: String,
+    val id: String,
     val slotNumber: Int,
     val label: String,
     val currentUrl: String,
@@ -88,7 +80,14 @@ data class TabProfileEntity(
     val screenHeightOverride: Int = 0,
     val pixelRatioOverride: Float = 0f,
     // v15: modo "Basada en IP" para zona horaria (se sincroniza antes de abrir).
-    val timezoneFromIp: Boolean = false
+    val timezoneFromIp: Boolean = false,
+    // v16 (rediseño): lo último detectado por el pre-launch IP sync.
+    val detectedIp: String = "",
+    val detectedCountryCode: String = "",
+    val lastIpSyncAt: Long = 0L,
+    val lastActiveTabId: String? = null,
+    val snapshotVersion: Int = 1,
+    val snapshotUpdatedAt: Long = 0L
 ) {
     fun toProxyConfig(): ProxyConfig = ProxyConfig(
         type = ProxyType.fromString(proxyType),
@@ -132,5 +131,149 @@ data class TabProfileEntity(
             DevicePreset.CUSTOM -> customUserAgent.trim()
             else -> preset.userAgent
         }
+    }
+
+    // --- Conversión al modelo nuevo (Room) ------------------------------
+
+    /** La fila `profiles` de este perfil. `currentUrl`/`pageTitle`/slot no se guardan aquí. */
+    fun toProfileEntity(): ProfileEntity = ProfileEntity(
+        id = id,
+        label = label,
+        contextId = contextId,
+        profileDirName = profileDirName,
+        proxyType = proxyType,
+        proxyHost = proxyHost,
+        proxyPort = proxyPort,
+        proxyUsername = proxyUsername,
+        proxyPassword = proxyPassword,
+        isIncognito = isIncognito,
+        devicePreset = devicePreset,
+        customUserAgent = customUserAgent,
+        localeCode = localeCode,
+        timezoneOverride = timezoneOverride,
+        antiFingerprint = antiFingerprint,
+        blockWebRtc = blockWebRtc,
+        fingerprintSeed = fingerprintSeed,
+        sortOrder = sortOrder,
+        lastAccessedAt = lastAccessedAt,
+        cachedHealthJson = cachedHealthJson,
+        cachedHealthAt = cachedHealthAt,
+        folderName = folderName,
+        tagsCsv = tagsCsv,
+        statusLabel = statusLabel,
+        isPinned = isPinned,
+        note = note,
+        startUrl = startUrl,
+        searchEngine = searchEngine,
+        saveHistory = saveHistory,
+        geoMode = geoMode,
+        geoLatitude = geoLatitude,
+        geoLongitude = geoLongitude,
+        localeFromIp = localeFromIp,
+        geoSource = geoSource,
+        geoCityName = geoCityName,
+        canvasMode = canvasMode,
+        webglImageMode = webglImageMode,
+        webglMetaMode = webglMetaMode,
+        audioMode = audioMode,
+        cpuCoresOverride = cpuCoresOverride,
+        customWebglVendor = customWebglVendor,
+        customWebglRenderer = customWebglRenderer,
+        screenWidthOverride = screenWidthOverride,
+        screenHeightOverride = screenHeightOverride,
+        pixelRatioOverride = pixelRatioOverride,
+        timezoneFromIp = timezoneFromIp,
+        detectedIp = detectedIp,
+        detectedCountryCode = detectedCountryCode,
+        lastIpSyncAt = lastIpSyncAt,
+        lastActiveTabId = lastActiveTabId ?: ProfileEntity.tabIdFor(id),
+        state = if (isOpen) ProfileEntity.STATE_ACTIVE else ProfileEntity.STATE_CLOSED,
+        snapshotVersion = snapshotVersion,
+        snapshotUpdatedAt = snapshotUpdatedAt
+    )
+
+    /** La pestaña activa de este perfil (id determinista, ver ProfileEntity.tabIdFor). */
+    fun toTabEntity(): TabEntity = TabEntity(
+        id = lastActiveTabId ?: ProfileEntity.tabIdFor(id),
+        profileId = id,
+        url = currentUrl,
+        title = pageTitle,
+        sortOrder = 0,
+        isActive = true,
+        desktopMode = false,
+        createdAt = lastAccessedAt,
+        lastAccessedAt = lastAccessedAt,
+        sessionStatePath = ""
+    )
+
+    companion object {
+        /** Nº de hueco derivado del id (`tab_N` -> N, otro formato -> 0). */
+        fun slotNumberForId(id: String): Int =
+            id.removePrefix("tab_").toIntOrNull() ?: 0
+
+        /** Reconstruye la vista dominio desde un perfil y su pestaña activa (o null). */
+        fun from(profile: ProfileEntity, tab: TabEntity?): TabProfileEntity =
+            TabProfileEntity(
+                id = profile.id,
+                slotNumber = slotNumberForId(profile.id),
+                label = profile.label,
+                currentUrl = tab?.url ?: profile.startUrl.ifEmpty { "" },
+                pageTitle = tab?.title ?: "",
+                contextId = profile.contextId,
+                profileDirName = profile.profileDirName,
+                proxyType = profile.proxyType,
+                proxyHost = profile.proxyHost,
+                proxyPort = profile.proxyPort,
+                proxyUsername = profile.proxyUsername,
+                proxyPassword = profile.proxyPassword,
+                isIncognito = profile.isIncognito,
+                devicePreset = profile.devicePreset,
+                customUserAgent = profile.customUserAgent,
+                localeCode = profile.localeCode,
+                timezoneOverride = profile.timezoneOverride,
+                antiFingerprint = profile.antiFingerprint,
+                blockWebRtc = profile.blockWebRtc,
+                fingerprintSeed = profile.fingerprintSeed,
+                isOpen = profile.isActive,
+                sortOrder = profile.sortOrder,
+                lastAccessedAt = profile.lastAccessedAt,
+                cachedHealthJson = profile.cachedHealthJson,
+                cachedHealthAt = profile.cachedHealthAt,
+                folderName = profile.folderName,
+                tagsCsv = profile.tagsCsv,
+                statusLabel = profile.statusLabel,
+                isPinned = profile.isPinned,
+                note = profile.note,
+                startUrl = profile.startUrl,
+                searchEngine = profile.searchEngine,
+                saveHistory = profile.saveHistory,
+                geoMode = profile.geoMode,
+                geoLatitude = profile.geoLatitude,
+                geoLongitude = profile.geoLongitude,
+                localeFromIp = profile.localeFromIp,
+                geoSource = profile.geoSource,
+                geoCityName = profile.geoCityName,
+                canvasMode = profile.canvasMode,
+                webglImageMode = profile.webglImageMode,
+                webglMetaMode = profile.webglMetaMode,
+                audioMode = profile.audioMode,
+                cpuCoresOverride = profile.cpuCoresOverride,
+                customWebglVendor = profile.customWebglVendor,
+                customWebglRenderer = profile.customWebglRenderer,
+                screenWidthOverride = profile.screenWidthOverride,
+                screenHeightOverride = profile.screenHeightOverride,
+                pixelRatioOverride = profile.pixelRatioOverride,
+                timezoneFromIp = profile.timezoneFromIp,
+                detectedIp = profile.detectedIp,
+                detectedCountryCode = profile.detectedCountryCode,
+                lastIpSyncAt = profile.lastIpSyncAt,
+                lastActiveTabId = profile.lastActiveTabId,
+                snapshotVersion = profile.snapshotVersion,
+                snapshotUpdatedAt = profile.snapshotUpdatedAt
+            )
+
+        /** Reconstruye desde un [ProfileWithTabs] (perfil + pestaña activa). */
+        fun from(withTabs: ProfileWithTabs): TabProfileEntity =
+            from(withTabs.profile, withTabs.activeTab())
     }
 }

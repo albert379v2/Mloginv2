@@ -4,66 +4,82 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+/**
+ * DAO de perfiles (Paso 1 del rediseño). Sustituye a `TabProfileDao`:
+ * las consultas de navegación viven en [TabDao]; aquí solo quedan las de
+ * configuración, estado y organización del perfil.
+ *
+ * Las lecturas que el repositorio necesita con pestañas usan
+ * [ProfileWithTabs] (perfil + sus pestañas en una sola transacción).
+ */
 @Dao
-interface TabProfileDao {
-    @Query("SELECT * FROM tab_profiles WHERE isOpen = 1 ORDER BY sortOrder ASC")
-    fun observeOpenTabs(): Flow<List<TabProfileEntity>>
+interface ProfileDao {
+    // --- Lecturas perfil + pestañas ------------------------------------
 
-    @Query("SELECT * FROM tab_profiles WHERE isOpen = 0 ORDER BY lastAccessedAt DESC")
-    fun observeArchivedProfiles(): Flow<List<TabProfileEntity>>
+    @Transaction
+    @Query("SELECT * FROM profiles WHERE state = 'ACTIVE' ORDER BY sortOrder ASC")
+    fun observeActiveProfilesWithTabs(): Flow<List<ProfileWithTabs>>
 
-    @Query("SELECT * FROM tab_profiles WHERE isOpen = 1 ORDER BY sortOrder ASC")
-    suspend fun getOpenTabsSync(): List<TabProfileEntity>
+    @Transaction
+    @Query("SELECT * FROM profiles WHERE state = 'CLOSED' ORDER BY lastAccessedAt DESC")
+    fun observeClosedProfilesWithTabs(): Flow<List<ProfileWithTabs>>
 
-    @Query("SELECT * FROM tab_profiles")
-    suspend fun getAllProfilesSync(): List<TabProfileEntity>
+    @Transaction
+    @Query("SELECT * FROM profiles WHERE state = 'ACTIVE' ORDER BY sortOrder ASC")
+    suspend fun getActiveProfilesWithTabsSync(): List<ProfileWithTabs>
 
-    @Query("SELECT * FROM tab_profiles WHERE id = :id LIMIT 1")
-    suspend fun getProfileById(id: String): TabProfileEntity?
+    @Transaction
+    @Query("SELECT * FROM profiles ORDER BY sortOrder ASC")
+    suspend fun getAllProfilesWithTabsSync(): List<ProfileWithTabs>
 
-    @Query("SELECT COUNT(*) FROM tab_profiles WHERE isOpen = 1")
-    suspend fun countOpenTabs(): Int
+    @Transaction
+    @Query("SELECT * FROM profiles WHERE id = :id LIMIT 1")
+    suspend fun getProfileWithTabsById(id: String): ProfileWithTabs?
+
+    // --- Lecturas solo perfil ------------------------------------------
+
+    @Query("SELECT * FROM profiles WHERE state = 'ACTIVE' ORDER BY sortOrder ASC")
+    suspend fun getOpenProfilesSync(): List<ProfileEntity>
+
+    @Query("SELECT * FROM profiles")
+    suspend fun getAllProfilesSync(): List<ProfileEntity>
+
+    @Query("SELECT * FROM profiles WHERE id = :id LIMIT 1")
+    suspend fun getProfileById(id: String): ProfileEntity?
+
+    @Query("SELECT COUNT(*) FROM profiles WHERE state = 'ACTIVE'")
+    suspend fun countActiveProfiles(): Int
+
+    @Query("SELECT COUNT(*) FROM profiles")
+    suspend fun countAllProfiles(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(profile: TabProfileEntity)
+    suspend fun upsert(profile: ProfileEntity)
 
     // --- Partial updates -------------------------------------------------
-    // Each query touches ONLY its own columns, atomically in SQLite.
-    // A navigation write can therefore never revert a proxy/config edit
-    // (or cached health) that landed while it was in flight, and vice
-    // versa -- the old read-copy-upsert of the whole entity could.
-    // All return the number of rows updated (0 = profile was deleted).
-
-    /** Null [url]/[title] keeps the stored value. */
-    @Query(
-        "UPDATE tab_profiles SET " +
-            "currentUrl = COALESCE(:url, currentUrl), " +
-            "pageTitle = COALESCE(:title, pageTitle), " +
-            "lastAccessedAt = :lastAccessedAt " +
-            "WHERE id = :id"
-    )
-    suspend fun updateNavigationState(
-        id: String,
-        url: String?,
-        title: String?,
-        lastAccessedAt: Long
-    ): Int
+    // Cada query toca SOLO sus propias columnas, atómicamente en SQLite.
+    // Una escritura de navegación nunca puede revertir una edición de
+    // proxy/configuración (o de health) que aterrizó mientras tanto, y
+    // viceversa. Todas devuelven el nº de filas actualizadas (0 = perfil
+    // eliminado). Heredado de TabProfileDao; solo cambió la tabla y que
+    // la navegación ya no vive aquí (ver TabDao.updateNavigationState).
 
     @Query(
-        "UPDATE tab_profiles SET cachedHealthJson = :healthJson, " +
+        "UPDATE profiles SET cachedHealthJson = :healthJson, " +
             "cachedHealthAt = :checkedAtMillis WHERE id = :id"
     )
     suspend fun updateCachedHealth(id: String, healthJson: String, checkedAtMillis: Long): Int
 
     @Query(
-        "UPDATE tab_profiles SET label = :label, proxyType = :proxyType, " +
+        "UPDATE profiles SET label = :label, proxyType = :proxyType, " +
             "proxyHost = :proxyHost, proxyPort = :proxyPort, " +
             "proxyUsername = :proxyUsername, proxyPassword = :proxyPassword, " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"
     )
-    suspend fun updateTabConfiguration(
+    suspend fun updateProfileConfiguration(
         id: String,
         label: String,
         proxyType: String,
@@ -75,7 +91,7 @@ interface TabProfileDao {
     ): Int
 
     @Query(
-        "UPDATE tab_profiles SET label = :label, proxyType = :proxyType, " +
+        "UPDATE profiles SET label = :label, proxyType = :proxyType, " +
             "proxyHost = :proxyHost, proxyPort = :proxyPort, " +
             "proxyUsername = :proxyUsername, proxyPassword = :proxyPassword, " +
             "isIncognito = :isIncognito, devicePreset = :devicePreset, " +
@@ -102,7 +118,7 @@ interface TabProfileDao {
             "timezoneFromIp = :timezoneFromIp, " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"
     )
-    suspend fun updateFullTabConfiguration(
+    suspend fun updateFullProfileConfiguration(
         id: String,
         label: String,
         proxyType: String,
@@ -148,7 +164,7 @@ interface TabProfileDao {
 
     /** Null [timezoneOverride]/[localeCode] keeps the stored value. */
     @Query(
-        "UPDATE tab_profiles SET " +
+        "UPDATE profiles SET " +
             "timezoneOverride = COALESCE(:timezoneOverride, timezoneOverride), " +
             "localeCode = COALESCE(:localeCode, localeCode), " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"
@@ -160,14 +176,21 @@ interface TabProfileDao {
         lastAccessedAt: Long
     ): Int
 
-    /** Atomic partial update for pre-launch IP sync; null keeps stored value. */
+    /**
+     * Atomic partial update for pre-launch IP sync; null keeps stored value.
+     * Además de lo que ya sincronizaba, guarda la IP y el país detectados
+     * y marca [lastIpSyncAt] (0 = no actualizar la marca).
+     */
     @Query(
-        "UPDATE tab_profiles SET " +
+        "UPDATE profiles SET " +
             "timezoneOverride = COALESCE(:timezoneOverride, timezoneOverride), " +
             "localeCode = COALESCE(:localeCode, localeCode), " +
             "geoLatitude = COALESCE(:geoLatitude, geoLatitude), " +
             "geoLongitude = COALESCE(:geoLongitude, geoLongitude), " +
             "geoCityName = COALESCE(:geoCityName, geoCityName), " +
+            "detectedIp = COALESCE(:detectedIp, detectedIp), " +
+            "detectedCountryCode = COALESCE(:detectedCountryCode, detectedCountryCode), " +
+            "lastIpSyncAt = CASE WHEN :lastIpSyncAt = 0 THEN lastIpSyncAt ELSE :lastIpSyncAt END, " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"
     )
     suspend fun updateIpSyncedFields(
@@ -177,23 +200,31 @@ interface TabProfileDao {
         geoLatitude: Double?,
         geoLongitude: Double?,
         geoCityName: String?,
+        detectedIp: String? = null,
+        detectedCountryCode: String? = null,
+        lastIpSyncAt: Long = 0L,
         lastAccessedAt: Long
     ): Int
 
     @Query(
-        "UPDATE tab_profiles SET label = :label, " +
+        "UPDATE profiles SET label = :label, " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"
     )
     suspend fun updateLabel(id: String, label: String, lastAccessedAt: Long): Int
 
     @Query(
-        "UPDATE tab_profiles SET isOpen = :isOpen, " +
+        "UPDATE profiles SET state = :state, " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"
     )
-    suspend fun updateIsOpen(id: String, isOpen: Boolean, lastAccessedAt: Long): Int
+    suspend fun updateProfileState(id: String, state: String, lastAccessedAt: Long): Int
 
     @Query(
-        "UPDATE tab_profiles SET isOpen = 1, sortOrder = :sortOrder, " +
+        "UPDATE profiles SET lastAccessedAt = :lastAccessedAt WHERE id = :id"
+    )
+    suspend fun updateLastAccessedAt(id: String, lastAccessedAt: Long): Int
+
+    @Query(
+        "UPDATE profiles SET state = 'ACTIVE', sortOrder = :sortOrder, " +
             "lastAccessedAt = :lastAccessedAt WHERE id = :id"
     )
     suspend fun restoreProfile(id: String, sortOrder: Int, lastAccessedAt: Long): Int
@@ -203,7 +234,7 @@ interface TabProfileDao {
      * lastAccessedAt: organizar no debe reordenar los perfiles en disco.
      */
     @Query(
-        "UPDATE tab_profiles SET folderName = :folderName, " +
+        "UPDATE profiles SET folderName = :folderName, " +
             "tagsCsv = :tagsCsv, statusLabel = :statusLabel, " +
             "isPinned = :isPinned WHERE id = :id"
     )
@@ -215,6 +246,20 @@ interface TabProfileDao {
         isPinned: Boolean
     ): Int
 
-    @Query("DELETE FROM tab_profiles WHERE id = :id")
+    /** Metadatos del snapshot al cerrar el perfil (ver REDISENO.md §3.3). */
+    @Query(
+        "UPDATE profiles SET lastActiveTabId = :lastActiveTabId, " +
+            "snapshotVersion = :snapshotVersion, " +
+            "snapshotUpdatedAt = :snapshotUpdatedAt WHERE id = :id"
+    )
+    suspend fun updateSnapshotMeta(
+        id: String,
+        lastActiveTabId: String?,
+        snapshotVersion: Int,
+        snapshotUpdatedAt: Long
+    ): Int
+
+    /** Borra el perfil; sus pestañas se borran en cascada (FK de `tabs`). */
+    @Query("DELETE FROM profiles WHERE id = :id")
     suspend fun deleteById(id: String)
 }
