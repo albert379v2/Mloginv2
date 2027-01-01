@@ -11,6 +11,7 @@ import com.albert379v2.mlogin.data.ProfileStorageManager
 import com.albert379v2.mlogin.data.ProfileWithTabs
 import com.albert379v2.mlogin.data.TabRepository
 import com.albert379v2.mlogin.ui.ProfileLifecycleController
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -157,10 +158,21 @@ class ProfileLifecycleControllerTest {
         // Volver a lanzar el perfil ya activo (p. ej. tocarlo en la
         // lista tras salir sin detenerlo): reanuda, no cierra y
         // vuelve a abrir.
-        var resumed = false
-        lifecycle.launchProfile(profile.id) { resumed = true }
-        advanceUntilIdle()
-        assertTrue(resumed)
+        //
+        // La confirmación es el propio callback onReady, esperado
+        // con un Deferred: launchProfile escribe en Room, que corre
+        // en su executor real, y advanceUntilIdle() solo drena el
+        // dispatcher del test — no espera a Room. Con el Deferred,
+        // la coroutine del test se suspende hasta que el lanzamiento
+        // termina de verdad; si el perfil se cerrara o el callback
+        // no llegara, el test fallaría por timeout en vez de leer
+        // el estado viejo (esa era la carrera que tumbaba este test
+        // en CI: advanceUntilIdle() volvía antes de que Room
+        // terminara y `resumed` seguía en false).
+        val resumedDeferred = CompletableDeferred<ProfileWithTabs>()
+        lifecycle.launchProfile(profile.id) { resumedDeferred.complete(it) }
+        val resumedProfile = resumedDeferred.await()
+        assertEquals(profile.id, resumedProfile.profile.id)
         assertEquals(profile.id, lifecycle.activeProfileId.value)
         assertTrue(profiles.getProfileById(profile.id)!!.isOpen)
         assertTrue(launched.size > firstLaunchCount)
