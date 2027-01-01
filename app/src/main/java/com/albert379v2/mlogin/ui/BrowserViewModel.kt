@@ -25,7 +25,7 @@ import com.albert379v2.mlogin.data.BatchAutodetectOutcome
 import com.albert379v2.mlogin.data.BatchProxyPlan
 import com.albert379v2.mlogin.data.NewTabProfileConfig
 import com.albert379v2.mlogin.data.ProfileTemplateEntity
-import com.albert379v2.mlogin.data.TabProfileRepository.ProfileSnapshot
+import com.albert379v2.mlogin.data.ProfileRepository.ProfileSnapshot
 import com.albert379v2.mlogin.data.ProfileTemplateRules
 import com.albert379v2.mlogin.data.ProfileWithTabs
 import com.albert379v2.mlogin.data.TabEntity
@@ -34,8 +34,10 @@ import com.albert379v2.mlogin.data.ProfileLocale
 import com.albert379v2.mlogin.data.ProfileStorageManager
 import com.albert379v2.mlogin.data.ProxyConfig
 import com.albert379v2.mlogin.data.SavedProxyEntity
+import com.albert379v2.mlogin.data.ProfileRepository
 import com.albert379v2.mlogin.data.TabProfileEntity
 import com.albert379v2.mlogin.data.TabProfileRepository
+import com.albert379v2.mlogin.data.TabRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -84,6 +86,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         database.profileTemplateDao()
     )
 
+    /** Nivel perfil (Paso 3): repositorio separado; la fachada [repository] delega en él. */
+    val profileRepository: ProfileRepository get() = repository.profileRepository
+
+    /** Nivel pestaña (Paso 3): repositorio separado; la fachada [repository] delega en él. */
+    val tabRepository: TabRepository get() = repository.tabRepository
+
     private val activeTabIdFlow = MutableStateFlow<String?>(null)
     private val launchedTabIdsFlow = MutableStateFlow<Set<String>>(emptySet())
     private val showTabGridFlow = MutableStateFlow(true)
@@ -100,10 +108,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     private val initializedFlow = MutableStateFlow(false)
     private val databaseErrorFlow = MutableStateFlow<String?>(null)
-    private val preparingProfileFlow = MutableStateFlow<PreparingProfileState?>(null)
-    val preparingProfile: StateFlow<PreparingProfileState?> = preparingProfileFlow.asStateFlow()
-    private var preparingJob: Job? = null
-    private var pendingSkipPrepare: (() -> Unit)? = null
+    /** Estado "Preparando perfil…": lo posee el controlador de nivel perfil (Paso 3). */
+    val preparingProfile: StateFlow<PreparingProfileState?> get() = lifecycleController.preparingProfile
 
     // Serializes navigation persistence in event order: location/title
     // callbacks fire rapidly and each used to launch an unordered
@@ -112,15 +118,64 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     // the Mutex (FIFO) keeps that order through the suspending writes.
     private val navigationWriteMutex = Mutex()
 
-    // Paso 2: un solo perfil activo a la vez. Este Mutex serializa
-    // lanzar/cerrar/cambiar de perfil, para que dos pulsaciones
-    // rápidas (o un cambio mientras otro cierra) no dejen dos
-    // perfiles ACTIVE ni un snapshot a medias. Las funciones públicas
-    // toman el Mutex y delegan en las versiones *Locked (que asumen
-    // que ya se tiene); nunca se anida el Mutex.
-    private val profileMutex = Mutex()
-    private val activeProfileIdFlow = MutableStateFlow<String?>(null)
-    val activeProfileId: StateFlow<String?> = activeProfileIdFlow.asStateFlow()
+    // --- Nivel perfil y nivel pestaña (Paso 3) -------------------------
+    // El ciclo de vida del perfil (lanzar/cerrar/cambiar, IP sync
+    // previo, snapshot en silencio) vive en ProfileLifecycleController
+    // con su propio Mutex; la navegación de pestañas vive en
+    // TabLevelController. Este ViewModel conserva la UI (flujos,
+    // uiState, diálogos) y delega en ellos. Solo un perfil activo a
+    // la vez: el Mutex del controlador serializa lanzar/cerrar/
+    // cambiar ante pulsaciones rápidas.
+    private val lifecycleController = ProfileLifecycleController(
+        scope = viewModelScope,
+        profiles = repository.profileRepository,
+        host = object : ProfileLifecycleController.Host {
+            override fun onProfileLaunched(profileId: String) {
+                activeTabIdFlow.value = profileId
+                launchedTabIdsFlow.update { it + profileId }
+                showTabGridFlow.value = false
+                findInPageFlow.value = FindInPageState()
+            }
+
+            override fun onProfileClosed(snapshot: ProfileRepository.ProfileSnapshot) {
+                launchedTabIdsFlow.update { it - snapshot.tabIds.toSet() - snapshot.profileId }
+                suspendedTabIdsFlow.update { it - snapshot.tabIds.toSet() }
+                liveStatesFlow.update { map -> map.filterKeys { it !in snapshot.tabIds } }
+                thumbnailsFlow.update { map ->
+                    map.filterKeys { it !in snapshot.tabIds && it != snapshot.profileId }
+                }
+                if (activeTabIdFlow.value == snapshot.profileId) {
+                    activeTabIdFlow.value = null
+                    showTabGridFlow.value = true
+                }
+            }
+
+            override fun showStatus(message: String) {
+                statusMessageFlow.value = message
+            }
+        },
+        launchedTabIds = launchedTabIdsFlow
+    )
+
+    /** Perfil activo (lo posee el controlador de nivel perfil). */
+    val activeProfileId: StateFlow<String?> get() = lifecycleController.activeProfileId
+
+    private val tabController = TabLevelController(
+        scope = viewModelScope,
+        tabs = repository.tabRepository,
+        profiles = repository.profileRepository,
+        lifecycle = lifecycleController,
+        activeTabId = activeTabIdFlow,
+        launchedTabIds = launchedTabIdsFlow,
+        showTabGrid = showTabGridFlow,
+        findInPage = findInPageFlow,
+        liveStates = liveStatesFlow,
+        navigationWriteMutex = navigationWriteMutex,
+        onTabLimitReached = {
+            statusMessageFlow.value =
+                getApplication<Application>().getString(R.string.tab_limit_reached)
+        }
+    )
 
     // Historial del contenedor activo para la pantalla de historial.
     // Siempre filtrado por el contextId del perfil actual; jamás se
@@ -482,223 +537,41 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun selectTab(tabId: String) {
-        activeTabIdFlow.value = tabId
-        launchedTabIdsFlow.update { it + tabId }
-        showTabGridFlow.value = false
-        findInPageFlow.value = FindInPageState()
-    }
+    // --- Nivel pestaña (Paso 3): delega en TabLevelController ---------
+    fun selectTab(tabId: String) = tabController.selectTab(tabId)
 
-    /**
-     * Opens a tab from the grid. If the tab has not been launched yet in this
-     * session AND has any "Basado en IP" setting, resolves exit IP data first
-     * ("Preparando perfil…") before activating the GeckoView session. Switching
-     * between already-launched tabs stays instant.
-     */
     fun selectAndPrepareTab(
         tab: TabProfileEntity,
         onReady: (TabProfileEntity) -> Unit
-    ) {
-        val needsFirstLaunchSync = tab.id !in launchedTabIdsFlow.value &&
-            ProfileIpSyncRules.needsIpSync(tab)
-        if (!needsFirstLaunchSync) {
-            selectTab(tab.id)
-            onReady(tab)
-            return
-        }
-        runWithPreLaunchSync(tab) { prepared ->
-            selectTab(prepared.id)
-            onReady(prepared)
-        }
-    }
+    ) = tabController.selectAndPrepareTab(tab, onReady)
 
-    // --- Ciclo de vida del perfil (Paso 2, estilo GoLogin) -------------
-    // Un perfil abre el motor y dentro funciona como un navegador
-    // normal con muchas pestañas; al cerrar o cambiar se guarda su
-    // snapshot en silencio y se libera el motor para el siguiente
-    // perfil. Solo un perfil activo a la vez (profileMutex).
-
+    // --- Nivel perfil (Paso 3): delega en ProfileLifecycleController ----
     /** Lanza un perfil (lo marca ACTIVE, restaura sus pestañas por URL). */
-    fun launchProfile(profileId: String, onReady: (ProfileWithTabs) -> Unit) {
-        viewModelScope.launch {
-            val domain = repository.getProfileById(profileId) ?: return@launch
-            val doLaunch: () -> Unit = {
-                viewModelScope.launch {
-                    val launched = profileMutex.withLock { launchProfileLocked(profileId) }
-                    if (launched != null) onReady(launched)
-                }
-            }
-            if (domain.id !in launchedTabIdsFlow.value && ProfileIpSyncRules.needsIpSync(domain)) {
-                runWithPreLaunchSync(domain) { doLaunch() }
-            } else {
-                doLaunch()
-            }
-        }
-    }
+    fun launchProfile(profileId: String, onReady: (ProfileWithTabs) -> Unit) =
+        lifecycleController.launchProfile(profileId, onReady)
 
     /** Cierra un perfil guardando su snapshot en silencio (botón stop). */
-    fun stopProfile(profileId: String, onStopped: (ProfileSnapshot) -> Unit) {
-        viewModelScope.launch {
-            val snapshot = profileMutex.withLock { closeProfileLocked(profileId) }
-            if (snapshot != null) onStopped(snapshot)
-        }
-    }
+    fun stopProfile(profileId: String, onStopped: (ProfileSnapshot) -> Unit) =
+        lifecycleController.stopProfile(profileId, onStopped)
 
     /** Cambia de perfil: cierra el anterior (snapshot silencioso) y lanza el siguiente. */
     fun switchProfile(
         fromProfileId: String?,
         toProfileId: String,
         onReady: (ProfileWithTabs) -> Unit
-    ) {
-        viewModelScope.launch {
-            val domain = repository.getProfileById(toProfileId) ?: return@launch
-            val doSwitch: () -> Unit = {
-                viewModelScope.launch {
-                    val launched = profileMutex.withLock {
-                        if (fromProfileId != null && fromProfileId != toProfileId) {
-                            closeProfileLocked(fromProfileId)
-                        }
-                        launchProfileLocked(toProfileId)
-                    }
-                    if (launched != null) onReady(launched)
-                }
-            }
-            if (domain.id !in launchedTabIdsFlow.value && ProfileIpSyncRules.needsIpSync(domain)) {
-                runWithPreLaunchSync(domain) { doSwitch() }
-            } else {
-                doSwitch()
-            }
-        }
-    }
+    ) = lifecycleController.switchProfile(fromProfileId, toProfileId, onReady)
 
     /** Pestañas guardadas de un perfil (Fase 1: restaurar por URL). */
-    fun restoreProfileTabs(profileId: String, onTabs: (List<TabEntity>) -> Unit) {
-        viewModelScope.launch {
-            onTabs(repository.restoreProfileTabs(profileId))
-        }
-    }
+    fun restoreProfileTabs(profileId: String, onTabs: (List<TabEntity>) -> Unit) =
+        lifecycleController.restoreProfileTabs(profileId, onTabs)
 
-    /** Asume profileMutex: marca ACTIVE y activa su flujo de UI. */
-    private suspend fun launchProfileLocked(profileId: String): ProfileWithTabs? {
-        val launched = repository.launchProfile(profileId) ?: return null
-        activeProfileIdFlow.value = profileId
-        activeTabIdFlow.value = profileId
-        launchedTabIdsFlow.update { it + profileId }
-        showTabGridFlow.value = false
-        findInPageFlow.value = FindInPageState()
-        return launched
-    }
+    fun skipPreparingProfile() = lifecycleController.skipPreparingProfile()
 
-    /** Asume profileMutex: snapshot silencioso + limpia el estado de UI de sus pestañas. */
-    private suspend fun closeProfileLocked(profileId: String): ProfileSnapshot? {
-        val snapshot = repository.closeProfile(profileId) ?: return null
-        launchedTabIdsFlow.update { it - snapshot.tabIds.toSet() - profileId }
-        suspendedTabIdsFlow.update { it - snapshot.tabIds.toSet() }
-        liveStatesFlow.update { map -> map.filterKeys { it !in snapshot.tabIds } }
-        thumbnailsFlow.update { map -> map.filterKeys { it !in snapshot.tabIds && it != profileId } }
-        if (activeTabIdFlow.value == profileId) {
-            activeTabIdFlow.value = null
-            showTabGridFlow.value = true
-        }
-        if (activeProfileIdFlow.value == profileId) activeProfileIdFlow.value = null
-        return snapshot
-    }
-
-    fun skipPreparingProfile() {
-        val skip = pendingSkipPrepare ?: return
-        pendingSkipPrepare = null
-        preparingJob?.cancel()
-        preparingJob = null
-        preparingProfileFlow.value = null
-        skip()
-    }
-
+    /** IP sync previo al lanzamiento (lo posee el controlador de nivel perfil). */
     private fun runWithPreLaunchSync(
         profile: TabProfileEntity,
         onComplete: (TabProfileEntity) -> Unit
-    ) {
-        preparingJob?.cancel()
-        val finished = AtomicBoolean(false)
-        val finishOnce: (TabProfileEntity) -> Unit = { result ->
-            if (finished.compareAndSet(false, true)) {
-                pendingSkipPrepare = null
-                preparingProfileFlow.value = null
-                onComplete(result)
-            }
-        }
-        if (!ProfileIpSyncRules.needsIpSync(profile)) {
-            finishOnce(profile)
-            return
-        }
-        val proxy = profile.toProxyConfig()
-        val route = ProfileIpSyncRules.routeFor(proxy)
-        if (route == IpSyncRoute.PROXY_INVALID) {
-            statusMessageFlow.value =
-                "Proxy incompleto en \"${profile.label}\": no se consultó la IP."
-            finishOnce(profile)
-            return
-        }
-        val detail = if (route == IpSyncRoute.PROXY) {
-            "Sincronizando idioma, zona y ubicación con el proxy…"
-        } else {
-            "Sincronizando idioma, zona y ubicación con tu IP actual (VPN)…"
-        }
-        pendingSkipPrepare = { finishOnce(profile) }
-        preparingProfileFlow.value = PreparingProfileState(
-            profileId = profile.id,
-            label = profile.label,
-            detail = detail
-        )
-        preparingJob = viewModelScope.launch {
-            val resolved = resolveAndPersistIpSync(profile, proxy, route)
-            if (finished.get()) return@launch
-            finishOnce(resolved)
-        }
-    }
-
-    private suspend fun resolveAndPersistIpSync(
-        profile: TabProfileEntity,
-        proxy: ProxyConfig,
-        route: IpSyncRoute
-    ): TabProfileEntity {
-        val exitResult = when (route) {
-            IpSyncRoute.PROXY -> IpQualityClient.fetchExit(proxy)
-            IpSyncRoute.DIRECT_OR_VPN -> IpQualityClient.fetchExitDirect()
-            IpSyncRoute.PROXY_INVALID -> return profile
-        }
-        val resolution = exitResult.fold(
-            onSuccess = { detected ->
-                ProfileIpSyncRules.resolveFromExit(profile, detected)
-            },
-            onFailure = {
-                if (route == IpSyncRoute.DIRECT_OR_VPN) {
-                    val fallback = ProfileIpSyncRules.resolveSystemFallback(profile)
-                    statusMessageFlow.value =
-                        "Sin respuesta al consultar la IP actual; usando valores del sistema."
-                    fallback
-                } else {
-                    statusMessageFlow.value =
-                        "No se pudo consultar la IP del proxy; usando los últimos datos guardados."
-                    return profile
-                }
-            }
-        )
-        if (!resolution.hasUpdates) return profile
-        val updated = repository.updateIpSyncedFields(
-            tabId = profile.id,
-            timezoneOverride = resolution.timezoneOverride,
-            localeCode = resolution.localeCode,
-            geoLatitude = resolution.geoLatitude,
-            geoLongitude = resolution.geoLongitude,
-            geoCityName = resolution.geoCityName,
-            detectedIp = resolution.detectedIp,
-            detectedCountryCode = resolution.detectedCountryCode
-        ) ?: profile
-        if (resolution.summary.isNotBlank()) {
-            statusMessageFlow.value = "Perfil sincronizado: ${resolution.summary}"
-        }
-        return updated
-    }
+    ) = lifecycleController.runWithPreLaunchSync(profile, onComplete)
 
     fun setTabGridVisible(visible: Boolean) {
         showTabGridFlow.value = visible
@@ -797,42 +670,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     /**
      * Opens a child tab when the USER asks for one (long-press menu ->
-     * "Abrir en pestaña hija"). Paso 2: la hija es una [TabEntity]
-     * DENTRO del perfil origen (mismo contextId/proxy/cookies), no un
-     * perfil nuevo. [onCreated] recibe la pestaña creada (o null si
-     * hay que rechazarla: límite de 10 pestañas por perfil u origen
-     * desaparecido); quien llama asegura su sesión Gecko con
-     * `ensureTabSession(perfil, hija)`. La pestaña activa del perfil
-     * pasa a ser la hija; el id activo de la UI sigue siendo el del
-     * perfil (la cuadrícula todavía lista perfiles, Paso 4).
-     * Pages asking for a window on their own (target="_blank" /
-     * window.open()) no longer come through here: Option B loads
-     * those in the current tab (see GeckoEngineManager.onNewSession).
+     * "Abrir en pestaña hija"). Nivel pestaña (Paso 3): delega en
+     * TabLevelController; la hija es una TabEntity DENTRO del perfil
+     * origen, no un perfil nuevo.
      */
     fun openChildTab(
         sourceTabId: String,
         uri: String,
         onCreated: (TabEntity?) -> Unit
-    ) {
-        viewModelScope.launch {
-            val source = repository.getProfileById(sourceTabId)
-            if (source == null) {
-                onCreated(null)
-                return@launch
-            }
-            val child = repository.createChildTab(source, uri)
-            if (child == null) {
-                statusMessageFlow.value =
-                    getApplication<Application>().getString(R.string.tab_limit_reached)
-                onCreated(null)
-                return@launch
-            }
-            launchedTabIdsFlow.update { it + child.id }
-            showTabGridFlow.value = false
-            findInPageFlow.value = FindInPageState()
-            onCreated(child)
-        }
-    }
+    ) = tabController.openChildTab(sourceTabId, uri, onCreated)
 
     fun openTabConfig(tab: TabProfileEntity) {
         editingTabFlow.value = tab
@@ -1481,53 +1327,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun onLocationChanged(tabId: String, url: String) {
-        liveStatesFlow.update { map ->
-            val prev = map[tabId] ?: TabLiveState()
-            map + (tabId to prev.copy(url = url))
-        }
-        viewModelScope.launch {
-            navigationWriteMutex.withLock {
-                repository.updateNavigationState(tabId, url = url)
-                // Mismo Mutex que la navegación: orden de eventos y sin
-                // pisar escrituras. También en incógnito (contenedor
-                // aislado que recuerda su estado); borrable desde Historial.
-                repository.recordHistoryVisit(tabId, url)
-            }
-        }
-    }
+    // --- Nivel pestaña (Paso 3): navegación, delega en TabLevelController
+    fun onLocationChanged(tabId: String, url: String) = tabController.onLocationChanged(tabId, url)
 
-    fun onTitleChanged(tabId: String, title: String) {
-        val currentUrl = liveStatesFlow.value[tabId]?.url.orEmpty()
-        liveStatesFlow.update { map ->
-            val prev = map[tabId] ?: TabLiveState()
-            map + (tabId to prev.copy(title = title))
-        }
-        viewModelScope.launch {
-            navigationWriteMutex.withLock {
-                repository.updateNavigationState(tabId, title = title)
-                repository.updateHistoryTitle(tabId, currentUrl, title)
-            }
-        }
-    }
+    fun onTitleChanged(tabId: String, title: String) = tabController.onTitleChanged(tabId, title)
 
-    fun onProgressChanged(tabId: String, progress: Int, isLoading: Boolean) {
-        liveStatesFlow.update { map ->
-            val prev = map[tabId] ?: TabLiveState()
-            map + (tabId to prev.copy(progress = progress, isLoading = isLoading))
-        }
-    }
+    fun onProgressChanged(tabId: String, progress: Int, isLoading: Boolean) =
+        tabController.onProgressChanged(tabId, progress, isLoading)
 
-    fun onNavigationCapabilitiesChanged(tabId: String, canGoBack: Boolean, canGoForward: Boolean) {
-        liveStatesFlow.update { map ->
-            val prev = map[tabId] ?: TabLiveState()
-            map + (tabId to prev.copy(canGoBack = canGoBack, canGoForward = canGoForward))
-        }
-    }
+    fun onNavigationCapabilitiesChanged(tabId: String, canGoBack: Boolean, canGoForward: Boolean) =
+        tabController.onNavigationCapabilitiesChanged(tabId, canGoBack, canGoForward)
+
+    /** Cierra UNA pestaña dentro de su perfil (nivel pestaña, Paso 3; la UI la usará en el Paso 4). */
+    fun closeTabInProfile(tabId: String, onClosed: (TabEntity?) -> Unit) =
+        tabController.closeTabInProfile(tabId, onClosed)
 }
-
-
-
-
-
-
