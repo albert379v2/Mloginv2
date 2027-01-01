@@ -111,25 +111,50 @@ class TabLevelController(
         onCreated: (TabEntity?) -> Unit
     ) {
         scope.launch {
-            val sourceTab = tabs.getTabById(sourceTabId)
-            val source = sourceTab?.let { profiles.getProfileById(it.profileId) }
-                ?: profiles.getProfileById(sourceTabId)
-            if (source == null) {
-                onCreated(null)
-                return@launch
-            }
-            val child = tabs.createChildTab(source, uri)
-            if (child == null) {
-                onTabLimitReached()
-                onCreated(null)
-                return@launch
-            }
-            activeTabId.value = child.id
-            launchedTabIds.update { it + child.id }
-            showTabGrid.value = false
-            findInPage.value = FindInPageState()
-            onCreated(child)
+            onCreated(openChildTabSuspend(sourceTabId, uri))
         }
+    }
+
+    /**
+     * Núcleo suspendido de [openChildTab]: hace TODO el trabajo
+     * (resolver el perfil origen, crear la hija en Room, marcarla
+     * activa visible en los flujos de UI) y solo devuelve cuando ya
+     * está hecho. La versión con callback lo lanza en [scope]
+     * (fire-and-forget, como la usa la UI), pero quien necesita
+     * observar el resultado —un test, o un llamador que encadene otra
+     * acción— llama a esta versión y sabe que al retornar la creación
+     * está completa.
+     *
+     * Por qué hace falta: la versión antigua hacía todo dentro del
+     * launch, con la escritura en Room ANTES de actualizar los flujos
+     * de UI. El test esperaba `awaitTabsCount(2)`, pero esa emisión
+     * del Flow de Room la dispara el upsert dentro de
+     * `createChildTab`, ANTES de que el launch reanude y ponga
+     * `activeTabId` / `launchedTabIds` / `showTabGrid`. El test podía
+     * reanudar y leer el estado viejo, y `advanceUntilIdle()` no
+     * ayuda: solo drena el dispatcher del test, no el executor real
+     * de Room donde está suspendido el launch. Por eso el test pasaba
+     * en el CI #13 y falló en el CI #14 sin que el Paso 4b tocara
+     * este camino: es una carrera latente, no una regresión del 4b.
+     * Con la versión suspendida no hay carrera que ganar: el retorno
+     * ES la confirmación. Mismo patrón que
+     * [closeTabInProfileSuspend].
+     */
+    suspend fun openChildTabSuspend(sourceTabId: String, uri: String): TabEntity? {
+        val sourceTab = tabs.getTabById(sourceTabId)
+        val source = sourceTab?.let { profiles.getProfileById(it.profileId) }
+            ?: profiles.getProfileById(sourceTabId)
+            ?: return null
+        val child = tabs.createChildTab(source, uri)
+        if (child == null) {
+            onTabLimitReached()
+            return null
+        }
+        activeTabId.value = child.id
+        launchedTabIds.update { it + child.id }
+        showTabGrid.value = false
+        findInPage.value = FindInPageState()
+        return child
     }
 
     /**

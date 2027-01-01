@@ -138,11 +138,6 @@ class TabLevelControllerTest {
             .first { tabs -> tabs.firstOrNull { it.isActive }?.id == expectedId }
     }
 
-    private suspend fun awaitTabsCount(profileId: String, expectedCount: Int) {
-        db.tabDao().observeTabsForProfile(profileId)
-            .first { it.size == expectedCount }
-    }
-
     private suspend fun awaitNoTabs(profileId: String) {
         db.tabDao().observeTabsForProfile(profileId).first { it.isEmpty() }
     }
@@ -175,12 +170,19 @@ class TabLevelControllerTest {
     fun openChildTabMakesChildTheActiveVisibleTab() = runTest {
         buildController(this)
         val profile = profiles.createNewTab()!!
-        var created: TabEntity? = null
-        controller.openChildTab(
+        // Versión suspendida: al retornar, la hija ya está creada en
+        // Room Y marcada activa visible en los flujos de UI. La
+        // versión con callback es fire-and-forget y su estado final
+        // no es observable de forma determinista: awaitTabsCount(2)
+        // se despierta con el upsert en Room, ANTES de que el launch
+        // actualice activeTabId/launchedTabIds/showTabGrid, y
+        // advanceUntilIdle no drena el executor real de Room
+        // (ver openChildTabSuspend). Por eso este test era
+        // intermitente: pasó en el CI #13 y falló en el #14 sin que
+        // el Paso 4b tocara este camino.
+        val created = controller.openChildTabSuspend(
             profile.activeTabId, "https://example.com/hija"
-        ) { created = it }
-        awaitTabsCount(profile.id, 2)
-        advanceUntilIdle()
+        )
         assertNotNull(created)
         assertEquals(profile.id, created!!.profileId)
         assertEquals(created!!.id, activeTabId.value)
