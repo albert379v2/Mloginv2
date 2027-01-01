@@ -249,15 +249,44 @@ class ProfileRepository(
      */
     suspend fun launchProfile(profileId: String): ProfileWithTabs? {
         val withTabs = profileDao.getProfileWithTabsById(profileId) ?: return null
-        if (withTabs.profile.isActive) return withTabs
-        val openProfiles = profileDao.getOpenProfilesSync()
-        profileDao.restoreProfile(
-            id = profileId,
-            sortOrder = (openProfiles.maxOfOrNull { it.sortOrder } ?: 0) + 1,
-            lastAccessedAt = System.currentTimeMillis()
-        )
-        val launched = profileDao.getProfileWithTabsById(profileId) ?: return null
+        if (!withTabs.profile.isActive) {
+            val openProfiles = profileDao.getOpenProfilesSync()
+            profileDao.restoreProfile(
+                id = profileId,
+                sortOrder = (openProfiles.maxOfOrNull { it.sortOrder } ?: 0) + 1,
+                lastAccessedAt = System.currentTimeMillis()
+            )
+        }
+        var launched = profileDao.getProfileWithTabsById(profileId) ?: return null
         storageManager.ensureProfileDirectory(launched.profile.profileDirName, launched.profile.contextId)
+        // Paso 4b (estilo GoLogin): abrir un perfil abre DIRECTO el
+        // navegador. Un perfil sin filas de pestaña (p. ej. se cerró
+        // su última pestaña, o una fila vieja sin pestañas) llegaba
+        // al navegador sin TabEntity: página en blanco, sin sesión
+        // que asegurar. Al lanzar, si no tiene ninguna, se crea su
+        // primera pestaña (la principal, con su URL de inicio) para
+        // que siempre haya una pestaña activa que abrir.
+        if (launched.tabs.isEmpty()) {
+            val domain = TabProfileEntity.from(launched)
+            val now = System.currentTimeMillis()
+            val mainTabId = ProfileEntity.tabIdFor(profileId)
+            tabDao.upsert(
+                TabEntity(
+                    id = mainTabId,
+                    profileId = profileId,
+                    url = ProfileSettingsRules.resolveStartUrl(
+                        domain.startUrl, domain.toSearchEngine()
+                    ),
+                    title = if (domain.isIncognito) "Incógnito · Nueva pestaña" else "Nueva pestaña",
+                    sortOrder = 0,
+                    isActive = true,
+                    createdAt = now,
+                    lastAccessedAt = now
+                )
+            )
+            profileDao.updateLastActiveTab(profileId, mainTabId, now)
+            launched = profileDao.getProfileWithTabsById(profileId) ?: return null
+        }
         return launched
     }
 

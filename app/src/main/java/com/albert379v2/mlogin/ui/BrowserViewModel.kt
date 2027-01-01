@@ -139,8 +139,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
              * perfil; el perfil activo va en `activeProfileId`.
              */
             override fun onProfileLaunched(launched: ProfileWithTabs) {
-                val view = TabProfileEntity.from(launched)
-                val tabId = view.activeTabId
+                // Paso 4b (estilo GoLogin): lanzar un perfil abre
+                // DIRECTO el navegador, sin pasar por la cuadrícula
+                // de pestañas (showTabGrid en false). La pestaña
+                // inicial es la activa REAL de Room
+                // (launched.activeTab()), no el lastActiveTabId
+                // guardado, que podría apuntar a una pestaña ya
+                // borrada y dejaría el navegador en blanco; el
+                // repositorio además garantiza que el perfil tenga
+                // al menos una pestaña al lanzar.
+                val tabId = launched.activeTab()?.id
+                    ?: TabProfileEntity.from(launched).activeTabId
                 activeTabIdFlow.value = tabId
                 launchedTabIdsFlow.update { it + tabId }
                 showTabGridFlow.value = false

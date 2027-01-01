@@ -15,6 +15,30 @@ data class FindInPageState(
     val totalMatches: Int = 0
 )
 
+/**
+ * Identidad del perfil activo para la barra del navegador (Paso 4b,
+ * estilo GoLogin Android: el contenedor se ve SIEMPRE dentro del
+ * navegador, nunca se duda en qué perfil se está). Datos puros, sin
+ * Compose: la UI mapea [colorIndex] a un color de la paleta.
+ * [countryCode] en mayúsculas o vacío; [ip] la IP detectada por el
+ * pre-launch sync o vacío; [proxyLabel] "Directo" o "Proxy HTTP/…".
+ */
+data class ProfileIdentity(
+    val label: String,
+    /** Inicial para el avatar (primera letra de [label], o "•"). */
+    val initial: String,
+    /** Índice determinista en la paleta de avatares (por id de perfil). */
+    val colorIndex: Int,
+    val countryCode: String,
+    val ip: String,
+    val proxyLabel: String
+) {
+    companion object {
+        /** Nº de colores de la paleta de avatares de la barra. */
+        const val PALETTE_SIZE = 4
+    }
+}
+
 data class BrowserUiState(
     val openTabs: List<TabProfileEntity> = emptyList(),
     val archivedProfiles: List<TabProfileEntity> = emptyList(),
@@ -108,4 +132,30 @@ data class BrowserUiState(
     /** Id de la pestaña principal del perfil activo, o null. */
     val activeProfileMainTabId: String?
         get() = activeProfileId?.let { ProfileEntity.tabIdFor(it) }
+
+    /**
+     * Identidad del perfil activo para la barra del navegador
+     * (Paso 4b): null sin perfil activo. Se deriva de [activeTab]
+     * (vista perfil + pestaña activa), así que el nombre, el país,
+     * la IP y el proxy son los del contenedor que se está usando.
+     */
+    val activeProfileIdentity: ProfileIdentity?
+        get() {
+            val profile = activeTab ?: return null
+            val proxy = profile.toProxyConfig()
+            val proxyLabel = if (proxy.isConfigured) {
+                "Proxy ${proxy.type.displayName}"
+            } else {
+                "Directo"
+            }
+            val label = profile.label.ifBlank { "Perfil" }
+            return ProfileIdentity(
+                label = label,
+                initial = label.firstOrNull()?.uppercaseChar()?.toString() ?: "•",
+                colorIndex = (profile.id.hashCode() and Int.MAX_VALUE) % ProfileIdentity.PALETTE_SIZE,
+                countryCode = profile.detectedCountryCode.trim().uppercase(),
+                ip = profile.detectedIp.trim(),
+                proxyLabel = proxyLabel
+            )
+        }
 }

@@ -5,6 +5,7 @@ import com.albert379v2.mlogin.data.TabProfileEntity
 import com.albert379v2.mlogin.ui.BrowserUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -166,6 +167,67 @@ class BrowserUiStateRecreationTest {
 
         // Sin perfil activo no hay dónde crear una pestaña hija.
         assertFalse(BrowserUiState().canCreateNewTab)
+    }
+
+    @Test
+    fun activeProfileIdentityIsVisibleInBrowser() {
+        // Paso 4b: dentro del navegador el perfil activo se ve
+        // siempre (nombre, país/IP, proxy) para no dudar en qué
+        // contenedor se está.
+        val active = tab("a_tab", "a", isActive = true)
+        val withIdentity = profile("a").copy(
+            label = "Contenedor 2",
+            detectedCountryCode = "us",
+            detectedIp = "203.0.113.7",
+            proxyType = "HTTP",
+            proxyHost = "proxy.example",
+            proxyPort = 8080
+        )
+        val state = BrowserUiState(
+            openTabs = listOf(withIdentity),
+            activeProfileId = "a",
+            activeProfileTabs = listOf(active),
+            activeTabId = "a_tab",
+            launchedTabIds = setOf("a_tab"),
+            showTabGrid = false
+        )
+        val identity = state.activeProfileIdentity
+        assertNotNull(identity)
+        assertEquals("Contenedor 2", identity?.label)
+        assertEquals("C", identity?.initial)
+        assertEquals("US", identity?.countryCode)
+        assertEquals("203.0.113.7", identity?.ip)
+        assertEquals("Proxy HTTP", identity?.proxyLabel)
+        assertTrue((identity?.colorIndex ?: -1) in 0..3)
+    }
+
+    @Test
+    fun activeProfileIdentityIsNullWithoutActiveProfile() {
+        val state = BrowserUiState(
+            openTabs = listOf(profile("a")),
+            activeProfileId = null,
+            activeProfileTabs = emptyList(),
+            activeTabId = null,
+            launchedTabIds = emptySet(),
+            showTabGrid = true
+        )
+        assertNull(state.activeProfileIdentity)
+    }
+
+    @Test
+    fun activeProfileIdentityShowsDirectWhenNoProxy() {
+        val active = tab("a_tab", "a", isActive = true)
+        val state = BrowserUiState(
+            openTabs = listOf(profile("a")),
+            activeProfileId = "a",
+            activeProfileTabs = listOf(active),
+            activeTabId = "a_tab",
+            launchedTabIds = setOf("a_tab"),
+            showTabGrid = false
+        )
+        assertEquals("Directo", state.activeProfileIdentity?.proxyLabel)
+        assertEquals("", state.activeProfileIdentity?.countryCode)
+        assertEquals("", state.activeProfileIdentity?.ip)
     }
 
     @Test

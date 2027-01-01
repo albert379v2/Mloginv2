@@ -152,6 +152,32 @@ class ProfileLifecycleTest {
     }
 
     @Test
+    fun launchProfileCreatesFirstTabWhenProfileHasNoTabs() = runTest {
+        // Paso 4b: abrir un perfil abre DIRECTO el navegador. Un
+        // perfil sin filas de pestaña llegaba al navegador sin
+        // TabEntity (página en blanco, sin sesión que asegurar):
+        // al lanzar se crea su primera pestaña (la principal).
+        val profile = repository.createNewTab()!!
+        repository.closeProfile(profile.id)
+        db.tabDao().deleteTabsForProfile(profile.id)
+        assertEquals(0, repository.getTabsForProfile(profile.id).size)
+
+        val launched = repository.launchProfile(profile.id)!!
+        assertTrue(launched.profile.isActive)
+        assertEquals(1, launched.tabs.size)
+        val main = launched.tabs.single()
+        assertEquals("${profile.id}_tab", main.id)
+        assertTrue(main.isActive)
+        assertEquals("https://duckduckgo.com", main.url)
+        assertEquals(main.id, repository.getActiveTabForProfile(profile.id)?.id)
+
+        // Idempotente: relanzar no duplica la pestaña principal.
+        val relaunched = repository.launchProfile(profile.id)!!
+        assertEquals(1, relaunched.tabs.size)
+        assertEquals(main.id, relaunched.tabs.single().id)
+    }
+
+    @Test
     fun switchProfileClosesPreviousAndOpensNextWithoutMixingTabs() = runTest {
         val profileA = repository.createNewTab()!!
         repository.createChildTab(profileA, "https://example.com/a-hija")!!

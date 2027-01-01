@@ -240,6 +240,7 @@ internal fun MLoginRoot(
                 openTabCount = uiState.activeProfileTabs.size,
                 canCreateNewTab = uiState.canCreateNewTab,
                 findInPage = uiState.findInPage,
+                profileIdentity = uiState.activeProfileIdentity,
                 onSubmitUrl = { url ->
                     uiState.activeTabId?.let { engineManager.loadUrl(it, url) }
                 },
@@ -426,10 +427,15 @@ internal fun MLoginRoot(
         }
 
         // Grid overlay (opaque surface prevents bleed/click-through).
-        // Paso 4, tres niveles visibles:
+        // Paso 4b (estilo GoLogin Android): tres niveles visibles, pero
+        // la cuadrícula de pestañas ya NO es un paso intermedio al
+        // abrir un perfil — lanzar un perfil abre directo el navegador
+        // (onProfileLaunched pone showTabGrid en false) y la cuadrícula
+        // solo se abre desde el botón contador de la barra, como vista
+        // general de las pestañas del perfil activo:
         // a. Sin perfil activo: lista de PERFILES (TabManagerGridScreen).
-        // b. Con perfil activo y cuadrícula abierta: solo las PESTAÑAS
-        //    de ese perfil (ProfileTabGridScreen).
+        // b. Con perfil activo y cuadrícula abierta desde el contador:
+        //    solo las PESTAÑAS de ese perfil (ProfileTabGridScreen).
         // c. Sin cuadrícula: el navegador (BrowserTopBar + GeckoView).
         if (uiState.showTabGrid) {
             Surface(
@@ -473,17 +479,20 @@ internal fun MLoginRoot(
                             }
                         },
                         onCreateNewTab = {
-                            val tabId = uiState.activeTabId
-                            if (tabId != null) {
-                                viewModel.openChildTab(
-                                    tabId, activeProfile.toSearchEngine().homeUrl
-                                ) { child ->
-                                    if (child != null) {
-                                        engineManager.ensureTabSession(
-                                            activeProfile, child, activity, makeActive = true
-                                        )
-                                        engineManager.setVisibleTab(child.id, false)
-                                    }
+                            // Paso 4b: sin pestaña activa (perfil con 0
+                            // pestañas, cuadrícula vacía) la fuente es
+                            // el PERFIL: openChildTab resuelve el perfil
+                            // desde su id. Antes, con activeTabId null,
+                            // el botón no hacía nada.
+                            val sourceId = uiState.activeTabId ?: activeProfile.id
+                            viewModel.openChildTab(
+                                sourceId, activeProfile.toSearchEngine().homeUrl
+                            ) { child ->
+                                if (child != null) {
+                                    engineManager.ensureTabSession(
+                                        activeProfile, child, activity, makeActive = true
+                                    )
+                                    engineManager.setVisibleTab(child.id, false)
                                 }
                             }
                         },

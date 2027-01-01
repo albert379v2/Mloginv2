@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -22,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddBox
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.BugReport
@@ -78,13 +80,16 @@ import com.albert379v2.mlogin.R
 import com.albert379v2.mlogin.browser.TabLiveState
 import com.albert379v2.mlogin.data.TabProfileEntity
 import com.albert379v2.mlogin.ui.FindInPageState
+import com.albert379v2.mlogin.ui.ProfileIdentity
 import com.albert379v2.mlogin.ui.theme.AmberProxy
 import com.albert379v2.mlogin.ui.theme.ChromeBlue
+import com.albert379v2.mlogin.ui.theme.CoralAlert
 import com.albert379v2.mlogin.ui.theme.CyberTeal
 import com.albert379v2.mlogin.ui.theme.ElevatedContainer
 import com.albert379v2.mlogin.ui.theme.HairlineBorder
 import com.albert379v2.mlogin.ui.theme.HighestContainer
 import com.albert379v2.mlogin.ui.theme.MidnightSurface
+import com.albert379v2.mlogin.ui.theme.ObsidianBg
 import com.albert379v2.mlogin.ui.theme.OnChromeBlue
 import com.albert379v2.mlogin.ui.theme.SlateTextMuted
 import com.albert379v2.mlogin.ui.theme.SlateTextPrimary
@@ -97,6 +102,8 @@ fun BrowserTopBar(
     openTabCount: Int,
     canCreateNewTab: Boolean,
     findInPage: FindInPageState,
+    /** Identidad del perfil activo (Paso 4b): null sin perfil activo. */
+    profileIdentity: ProfileIdentity? = null,
     onSubmitUrl: (String) -> Unit,
     onReloadOrStop: () -> Unit,
     onGoBack: () -> Unit,
@@ -288,6 +295,23 @@ fun BrowserTopBar(
                         }
                     }
 
+                    // Botón "+" estilo GoLogin/Chrome: nueva pestaña
+                    // hija dentro del perfil activo, sin pasar por la
+                    // cuadrícula (Paso 4b).
+                    IconButton(
+                        onClick = onNewIsolatedTab,
+                        enabled = canCreateNewTab,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("new_tab_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Nueva pestaña",
+                            tint = if (canCreateNewTab) SlateTextPrimary else SlateTextMuted
+                        )
+                    }
+
                     // 3-Dot Chrome Overflow Menu Button
                     Box {
                         IconButton(
@@ -375,6 +399,19 @@ fun BrowserTopBar(
                             }
                         )
                     }
+                }
+
+                // Franja de identidad del perfil (Paso 4b, estilo
+                // GoLogin): el contenedor se ve SIEMPRE dentro del
+                // navegador — avatar con su inicial y color, nombre,
+                // país/IP y proxy — para no dudar en qué perfil se está.
+                if (profileIdentity != null) {
+                    ProfileIdentityStrip(
+                        identity = profileIdentity,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_identity_strip")
+                    )
                 }
             }
 
@@ -872,6 +909,77 @@ private fun ChromeFindInPageBar(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = stringResource(R.string.cd_find_close),
                 tint = SlateTextPrimary
+            )
+        }
+    }
+}
+
+/** Paleta de avatares de perfil (Paso 4b): un color por perfil, por [ProfileIdentity.colorIndex]. */
+private val ProfileAvatarPalette = listOf(ChromeBlue, CyberTeal, AmberProxy, CoralAlert)
+
+/**
+ * Franja fina bajo la omnibox con la identidad del perfil activo:
+ * avatar con inicial y color propio, nombre, país/IP detectada y
+ * proxy. Es lo que en GoLogin Android es el logo verde a la
+ * izquierda de la barra: el contenedor siempre visible.
+ */
+@Composable
+private fun ProfileIdentityStrip(
+    identity: ProfileIdentity,
+    modifier: Modifier = Modifier
+) {
+    val avatarColor = ProfileAvatarPalette[
+        identity.colorIndex.coerceIn(0, ProfileAvatarPalette.lastIndex)
+    ]
+    val detail = buildList {
+        if (identity.countryCode.isNotBlank()) add(identity.countryCode)
+        if (identity.ip.isNotBlank()) add(identity.ip)
+        add(identity.proxyLabel)
+    }.joinToString(" · ")
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = avatarColor,
+            modifier = Modifier.size(22.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = identity.initial,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = ObsidianBg
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = identity.label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.Bold
+            ),
+            color = SlateTextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .testTag("profile_identity_label")
+        )
+        if (detail.isNotBlank()) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = SlateTextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("profile_identity_detail")
             )
         }
     }
