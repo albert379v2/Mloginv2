@@ -1,0 +1,221 @@
+package com.albert379v2.mlogin
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.albert379v2.mlogin.browser.TabLiveState
+import com.albert379v2.mlogin.data.BrowserDatabase
+import com.albert379v2.mlogin.data.ProfileRepository
+import com.albert379v2.mlogin.data.ProfileStorageManager
+import com.albert379v2.mlogin.data.ProfileWithTabs
+import com.albert379v2.mlogin.data.TabEntity
+import com.albert379v2.mlogin.data.TabRepository
+import com.albert379v2.mlogin.ui.FindInPageState
+import com.albert379v2.mlogin.ui.ProfileLifecycleController
+import com.albert379v2.mlogin.ui.TabLevelController
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Nivel PESTAÑA del ViewModel (Paso 4): la pestaña activa se guarda
+ * por su id de PESTAÑA ([TabEntity.id]), no por el id del perfil.
+ * Seleccionar una pestaña la activa en Room y en la UI; crear una
+ * hija la deja como activa visible; cerrar la activa activa otra del
+ * mismo perfil (o vuelve a la cuadrícula si no queda ninguna).
+ * Sin motor Gecko aquí: se prueban los controladores sobre Room en
+ * memoria; la sesión Gecko la verifica el CI / la app.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class TabLevelControllerTest {
+
+    private lateinit var db: BrowserDatabase
+    private lateinit var storageManager: ProfileStorageManager
+    private lateinit var profiles: ProfileRepository
+    private lateinit var tabs: TabRepository
+    private lateinit var lifecycle: ProfileLifecycleController
+    private lateinit var controller: TabLevelController
+
+    private val activeTabId = MutableStateFlow<String?>(null)
+    private val launchedTabIds = MutableStateFlow<Set<String>>(emptySet())
+    private val showTabGrid = MutableStateFlow(true)
+    private val findInPage = MutableStateFlow(FindInPageState())
+    private val liveStates = MutableStateFlow<Map<String, TabLiveState>>(emptyMap())
+
+    @Before
+    fun setUp() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, BrowserDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        storageManager = ProfileStorageManager(context)
+        storageManager.profilesRootDir.deleteRecursively()
+        tabs = TabRepository(
+            db.profileDao(),
+            db.tabDao(),
+            db.historyDao(),
+            db.sitePermissionDao(),
+            db.bookmarkDao(),
+            db.profileSessionDao()
+        )
+        profiles = ProfileRepository(
+            db.profileDao(),
+            db.tabDao(),
+            storageManager,
+            db.historyDao(),
+            db.sitePermissionDao(),
+            db.proxyBankDao(),
+            db.bookmarkDao(),
+            db.profileSessionDao(),
+            db.profileTemplateDao(),
+            tabs
+        )
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+        storageManager.profilesRootDir.deleteRecursively()
+    }
+
+    private fun buildController(scope: kotlinx.coroutines.CoroutineScope) {
+        lifecycle = ProfileLifecycleController(
+            scope = scope,
+            profiles = profiles,
+            host = object : ProfileLifecycleController.Host {
+                override fun onProfileLaunched(launched: ProfileWithTabs) {}
+                override fun onProfileClosed(
+                    snapshot: ProfileRepository.ProfileSnapshot
+                ) {
+                }
+
+                override fun showStatus(message: String) {}
+            }
+        )
+        controller = TabLevelController(
+            scope = scope,
+            tabs = tabs,
+            profiles = profiles,
+            lifecycle = lifecycle,
+            activeTabId = activeTabId,
+            launchedTabIds = launchedTabIds,
+            showTabGrid = showTabGrid,
+            findInPage = findInPage,
+            liveStates = liveStates,
+            navigationWriteMutex = Mutex(),
+            onTabLimitReached = {}
+        )
+    }
+
+    @Test
+    fun selectTabActivatesTabIdAndPersistsActiveInRoom() = runTest {
+        buildController(this)
+        val profile = profiles.createNewTab()!!
+        val child = tabs.createChildTab(profile, "https://example.com/hija")!!
+        // La hija nace activa en Room; seleccionar la principal cambia
+        // la activa a ella, por id de pestaña.
+        controller.selectTab(profile.activeTabId)
+        runCurrent()
+        assertEquals(profile.activeTabId, activeTabId.value)
+        assertFalse(showTabGrid.value)
+        assertEquals(
+            profile.activeTabId,
+            db.tabDao().getActiveTabForProfile(profile.id)?.id
+        )
+        // Y al revés: seleccionar la hija vuelve a activarla.
+        controller.selectTab(child.id)
+        runCurrent()
+        assertEquals(child.id, activeTabId.value)
+        assertEquals(child.id, db.tabDao().getActiveTabForProfile(profile.id)?.id)
+    }
+
+    @Test
+    fun openChildTabMakesChildTheActiveVisibleTab() = runTest {
+        buildController(this)
+        val profile = profiles.createNewTab()!!
+        var created: TabEntity? = null
+        controller.openChildTab(
+            profile.activeTabId, "https://example.com/hija"
+        ) { created = it }
+        runCurrent()
+        assertNotNull(created)
+        assertEquals(profile.id, created!!.profileId)
+        assertEquals(created!!.id, activeTabId.value)
+        assertFalse(showTabGrid.value)
+        assertTrue(created!!.id in launchedTabIds.value)
+        assertEquals(created!!.id, db.tabDao().getActiveTabForProfile(profile.id)?.id)
+    }
+
+    @Test
+    fun closeTabInProfileActivatesAnotherTabOfTheSameProfile() = runTest {
+        buildController(this)
+        val profile = profiles.createNewTab()!!
+        val child1 = tabs.createChildTab(profile, "https://example.com/1")!!
+        val child2 = tabs.createChildTab(profile, "https://example.com/2")!!
+        controller.selectTab(child2.id)
+        runCurrent()
+        assertEquals(child2.id, activeTabId.value)
+
+        var closed: TabEntity? = null
+        var newActive: TabEntity? = null
+        controller.closeTabInProfile(child2.id) { c, n ->
+            closed = c
+            newActive = n
+        }
+        runCurrent()
+        assertEquals(child2.id, closed?.id)
+        assertNotNull(newActive)
+        assertEquals(child1.id, newActive!!.id)
+        assertEquals(child1.id, activeTabId.value)
+        assertFalse(showTabGrid.value)
+        assertFalse(child2.id in launchedTabIds.value)
+    }
+
+    @Test
+    fun closeLastTabInProfileReturnsToProfileTabGrid() = runTest {
+        buildController(this)
+        val profile = profiles.createNewTab()!!
+        controller.selectTab(profile.activeTabId)
+        runCurrent()
+        assertEquals(profile.activeTabId, activeTabId.value)
+
+        var closed: TabEntity? = null
+        var newActive: TabEntity? = null
+        controller.closeTabInProfile(profile.activeTabId) { c, n ->
+            closed = c
+            newActive = n
+        }
+        runCurrent()
+        assertNotNull(closed)
+        assertNull(newActive)
+        assertNull(activeTabId.value)
+        assertTrue(showTabGrid.value)
+        assertTrue(db.tabDao().getTabsForProfile(profile.id).isEmpty())
+    }
+
+    @Test
+    fun selectAndPrepareTabActivatesChildTabWithProfile() = runTest {
+        buildController(this)
+        val profile = profiles.createNewTab()!!
+        val child = tabs.createChildTab(profile, "https://example.com/hija")!!
+        var ready: TabEntity? = null
+        controller.selectAndPrepareTab(child, profile) { ready = it }
+        runCurrent()
+        assertEquals(child, ready)
+        assertEquals(child.id, activeTabId.value)
+        assertFalse(showTabGrid.value)
+    }
+}

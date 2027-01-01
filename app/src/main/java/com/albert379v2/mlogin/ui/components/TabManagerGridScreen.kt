@@ -98,6 +98,12 @@ import com.albert379v2.mlogin.ui.theme.TealContainer
  * buscador y filtro por carpeta. La miniatura y el título/URL recordados
  * siguen visibles en la fila: identificar perfiles es decisión del usuario.
  *
+ * Paso 4: esta pantalla lista PERFILES (nivel a); las pestañas de un
+ * perfil activo viven en [ProfileTabGridScreen]. `activeProfileId` marca
+ * la fila activa; "en marcha" es el estado ACTIVE del perfil en Room
+ * ([TabProfileEntity.isOpen]), no `launchedTabIds` (que ahora guarda ids
+ * de PESTAÑA). El botón + crea un PERFIL (tope [canCreateNewProfile]).
+ *
  * El editor completo por secciones es el PR 2; aquí organizar es un
  * diálogo corto (carpeta, etiquetas, estado, fijado).
  */
@@ -105,13 +111,11 @@ import com.albert379v2.mlogin.ui.theme.TealContainer
 fun TabManagerGridScreen(
     openTabs: List<TabProfileEntity>,
     archivedProfiles: List<TabProfileEntity>,
-    activeTabId: String?,
-    launchedTabIds: Set<String>,
-    suspendedTabIds: Set<String> = emptySet(),
+    activeProfileId: String?,
     canReturnToActiveTab: Boolean,
     liveStates: Map<String, TabLiveState>,
     thumbnails: Map<String, Bitmap>,
-    canCreateNewTab: Boolean,
+    canCreateNewProfile: Boolean,
     onSelectTab: (TabProfileEntity) -> Unit,
     onCreateNewTab: () -> Unit,
     onRequestCloseTab: (TabProfileEntity) -> Unit,
@@ -190,7 +194,7 @@ fun TabManagerGridScreen(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = if (canCreateNewTab) {
+                        color = if (canCreateNewProfile) {
                             com.albert379v2.mlogin.ui.theme.ChromeBlueContainer
                         } else {
                             AmberProxy.copy(alpha = 0.2f)
@@ -199,7 +203,7 @@ fun TabManagerGridScreen(
                         Text(
                             text = "${openTabs.size} / ${TabProfileRepository.MAX_OPEN_TABS} activas",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (canCreateNewTab) {
+                            color = if (canCreateNewProfile) {
                                 com.albert379v2.mlogin.ui.theme.ChromeBlue
                             } else {
                                 AmberProxy
@@ -207,14 +211,11 @@ fun TabManagerGridScreen(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
-                    if (suspendedTabIds.isNotEmpty()) {
-                        CounterChip("${suspendedTabIds.size} dormidas")
-                    }
                     if (archivedProfiles.isNotEmpty()) {
                         CounterChip("${archivedProfiles.size} en disco")
                     }
                 }
-                if (!canCreateNewTab) {
+                if (!canCreateNewProfile) {
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = stringResource(R.string.tab_limit_reached),
@@ -273,7 +274,7 @@ fun TabManagerGridScreen(
 
                 FilledIconButton(
                     onClick = onCreateNewTab,
-                    enabled = canCreateNewTab,
+                    enabled = canCreateNewProfile,
                     colors = IconButtonDefaults.filledIconButtonColors(
                         containerColor = com.albert379v2.mlogin.ui.theme.ChromeBlue,
                         contentColor = com.albert379v2.mlogin.ui.theme.OnChromeBlue,
@@ -418,9 +419,7 @@ fun TabManagerGridScreen(
                             tab = tab,
                             liveState = liveStates[tab.id],
                             thumbnail = thumbnails[tab.id],
-                            isActive = tab.id == activeTabId,
-                            isLaunched = tab.id in launchedTabIds,
-                            isSuspended = tab.id in suspendedTabIds,
+                            isActive = tab.id == activeProfileId,
                             isArchived = false,
                             onPlay = { onSelectTab(tab) },
                             onStop = { onRequestCloseTab(tab) },
@@ -449,8 +448,6 @@ fun TabManagerGridScreen(
                                 liveState = null,
                                 thumbnail = thumbnails[archived.id],
                                 isActive = false,
-                                isLaunched = false,
-                                isSuspended = false,
                                 isArchived = true,
                                 onPlay = { onRestoreArchived(archived) },
                                 onStop = { onRestoreArchived(archived) },
@@ -600,8 +597,6 @@ private fun ProfileRow(
     liveState: TabLiveState?,
     thumbnail: Bitmap?,
     isActive: Boolean,
-    isLaunched: Boolean,
-    isSuspended: Boolean,
     isArchived: Boolean,
     onPlay: () -> Unit,
     onStop: () -> Unit,
@@ -629,7 +624,9 @@ private fun ProfileRow(
             ).firstOrNull() ?: ""
         }
     }
-    val running = isLaunched && !isSuspended && !isArchived
+    // En marcha = perfil ACTIVE en Room (Paso 4). El estado dormido es
+    // por pestaña y se muestra en la cuadrícula de pestañas del perfil.
+    val running = !isArchived && tab.isOpen
     var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
@@ -720,7 +717,6 @@ private fun ProfileRow(
                     append(
                         when {
                             isArchived -> " · En disco"
-                            isSuspended -> " · Dormida"
                             running -> " · Activa"
                             else -> ""
                         }

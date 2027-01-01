@@ -2,8 +2,11 @@ package com.albert379v2.mlogin.ui
 
 import android.graphics.Bitmap
 import com.albert379v2.mlogin.browser.TabLiveState
+import com.albert379v2.mlogin.data.ProfileEntity
+import com.albert379v2.mlogin.data.TabEntity
 import com.albert379v2.mlogin.data.TabProfileEntity
 import com.albert379v2.mlogin.data.TabProfileRepository
+import com.albert379v2.mlogin.data.TabRepository
 
 data class FindInPageState(
     val isActive: Boolean = false,
@@ -15,6 +18,7 @@ data class FindInPageState(
 data class BrowserUiState(
     val openTabs: List<TabProfileEntity> = emptyList(),
     val archivedProfiles: List<TabProfileEntity> = emptyList(),
+    /** Id de la PESTAÑA activa ([TabEntity.id], Paso 4), no del perfil. */
     val activeTabId: String? = null,
     val launchedTabIds: Set<String> = emptySet(),
     val showTabGrid: Boolean = true,
@@ -30,13 +34,38 @@ data class BrowserUiState(
     val statusMessage: String? = null,
     val isInitialized: Boolean = false,
     /** Error al abrir la base de datos (p. ej. salto de esquema sin migración). Los datos no se borraron. */
-    val databaseError: String? = null
+    val databaseError: String? = null,
+    // --- Paso 4: perfil activo y sus pestañas ---------------------------
+    /** Id del perfil activo (lo posee ProfileLifecycleController). */
+    val activeProfileId: String? = null,
+    /** Pestañas del perfil activo, en orden (TabDao.observeTabsForProfile). */
+    val activeProfileTabs: List<TabEntity> = emptyList(),
+    /** La pestaña activa dentro del perfil activo, o null. */
+    val activeTabEntity: TabEntity? = null
 ) {
+    /**
+     * Vista "perfil + pestaña activa" (Paso 4): el perfil activo con la
+     * URL/título de su pestaña activa. Su [TabProfileEntity.id] sigue
+     * siendo el id del PERFIL (lo usan los diálogos y el editor, que
+     * editan el perfil); la pestaña activa es [activeTabId] /
+     * [activeTabEntity].
+     */
     val activeTab: TabProfileEntity?
-        get() = activeTabId?.let { id -> openTabs.firstOrNull { it.id == id } }
+        get() {
+            val profile = activeProfileId?.let { pid ->
+                openTabs.firstOrNull { it.id == pid }
+            } ?: return null
+            val tab = activeTabEntity ?: return profile
+            return profile.copy(
+                currentUrl = tab.url,
+                pageTitle = tab.title,
+                lastActiveTabId = tab.id
+            )
+        }
 
     val canReturnToActiveTab: Boolean
-        get() = activeTabId != null && activeTabId in launchedTabIds && openTabs.any { it.id == activeTabId }
+        get() = activeTabId != null && activeTabId in launchedTabIds &&
+            activeTabEntity != null
 
     /**
      * Active tab whose Gecko session must exist right now: it was already
@@ -45,16 +74,30 @@ data class BrowserUiState(
      * new GeckoEngineManager has no sessions, so the root composable
      * re-ensures this tab instead of showing a blank page. On cold start
      * nothing is launched and the grid is up, so this stays null and no
-     * profile auto-launches.
+     * profile auto-launches. Resuelve contra la pestaña activa
+     * ([TabEntity], Paso 4), no contra `openTabs` (perfiles).
      */
-    val activeTabToEnsure: TabProfileEntity?
+    val activeTabToEnsure: TabEntity?
         get() = if (!showTabGrid) {
-            activeTab?.takeIf { it.id in launchedTabIds }
+            activeTabEntity?.takeIf { it.id in launchedTabIds }
         } else {
             null
         }
 
+    /**
+     * Crear pestaña DENTRO del perfil activo (Paso 4): tope de
+     * [TabRepository.MAX_TABS_PER_PROFILE] pestañas por perfil, no de
+     * perfiles abiertos. Sin perfil activo no hay dónde crearla.
+     */
     val canCreateNewTab: Boolean
-        get() = openTabs.size < TabProfileRepository.MAX_OPEN_TABS
-}
+        get() = activeProfileId != null &&
+            activeProfileTabs.size < TabRepository.MAX_TABS_PER_PROFILE
 
+    /** Crear un perfil nuevo (desde la lista de perfiles): tope de perfiles activos. */
+    val canCreateNewProfile: Boolean
+        get() = openTabs.size < TabProfileRepository.MAX_OPEN_TABS
+
+    /** Id de la pestaña principal del perfil activo, o null. */
+    val activeProfileMainTabId: String?
+        get() = activeProfileId?.let { ProfileEntity.tabIdFor(it) }
+}

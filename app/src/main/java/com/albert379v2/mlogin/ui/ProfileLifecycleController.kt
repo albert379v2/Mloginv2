@@ -42,14 +42,17 @@ import kotlinx.coroutines.sync.withLock
 class ProfileLifecycleController(
     private val scope: CoroutineScope,
     private val profiles: ProfileRepository,
-    private val host: Host,
-    /** Pestañas ya lanzadas en esta sesión (las mantiene el ViewModel). */
-    private val launchedTabIds: StateFlow<Set<String>>
+    private val host: Host
 ) {
     /** Lo que el controlador necesita del ViewModel que lo aloja. */
     interface Host {
-        /** Un perfil quedó ACTIVE: activar su pestaña en la UI. */
-        fun onProfileLaunched(profileId: String)
+        /**
+         * Un perfil quedó ACTIVE: activar su pestaña en la UI (Paso 4:
+         * recibe el [ProfileWithTabs] lanzado, no solo el id del
+         * perfil, porque la pestaña activa inicial es su pestaña
+         * principal o su `lastActiveTabId`, no el perfil).
+         */
+        fun onProfileLaunched(launched: ProfileWithTabs)
 
         /** Un perfil se cerró con snapshot: limpiar su estado vivo de la UI. */
         fun onProfileClosed(snapshot: ProfileRepository.ProfileSnapshot)
@@ -77,7 +80,7 @@ class ProfileLifecycleController(
                     if (launched != null) onReady(launched)
                 }
             }
-            if (domain.id !in launchedTabIds.value && ProfileIpSyncRules.needsIpSync(domain)) {
+            if (activeProfileIdFlow.value != domain.id && ProfileIpSyncRules.needsIpSync(domain)) {
                 runWithPreLaunchSync(domain) { doLaunch() }
             } else {
                 doLaunch()
@@ -112,7 +115,7 @@ class ProfileLifecycleController(
                     if (launched != null) onReady(launched)
                 }
             }
-            if (domain.id !in launchedTabIds.value && ProfileIpSyncRules.needsIpSync(domain)) {
+            if (activeProfileIdFlow.value != domain.id && ProfileIpSyncRules.needsIpSync(domain)) {
                 runWithPreLaunchSync(domain) { doSwitch() }
             } else {
                 doSwitch()
@@ -131,7 +134,7 @@ class ProfileLifecycleController(
     private suspend fun launchProfileLocked(profileId: String): ProfileWithTabs? {
         val launched = profiles.launchProfile(profileId) ?: return null
         activeProfileIdFlow.value = profileId
-        host.onProfileLaunched(profileId)
+        host.onProfileLaunched(launched)
         return launched
     }
 

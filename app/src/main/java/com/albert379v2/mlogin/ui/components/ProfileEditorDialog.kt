@@ -75,9 +75,11 @@ import com.albert379v2.mlogin.data.GeolocationMode
 import com.albert379v2.mlogin.data.GeolocationSource
 import com.albert379v2.mlogin.data.HardwareRules
 import com.albert379v2.mlogin.data.NewTabProfileConfig
+import com.albert379v2.mlogin.data.ProfileEntity
 import com.albert379v2.mlogin.data.ProfileLocale
 import com.albert379v2.mlogin.data.ProfileOrganization
 import com.albert379v2.mlogin.data.SignalMode
+import com.albert379v2.mlogin.data.TabEntity
 import com.albert379v2.mlogin.data.WebglMetaMode
 import com.albert379v2.mlogin.data.ProfileSettingsRules
 import com.albert379v2.mlogin.data.ProxyConfig
@@ -121,6 +123,48 @@ private enum class EditorSection(val title: String) {
  * Solo ajustes reales: WebRTC y DNS se muestran como estado de solo
  * lectura, sin interruptores falsos ni enmascarado.
  */
+/**
+ * Editor del PERFIL (Paso 4): edita la configuración del perfil
+ * (proxy, huella, dispositivo, idioma, zona, geolocalización…), no
+ * una pestaña. `tab` es la vista "perfil + pestaña activa" del
+ * perfil a editar (o null para crear uno nuevo); el guardado va a
+ * `ProfileRepository.updateFullTabConfiguration` con el id del
+ * PERFIL. La URL/título de la pestaña no se editan aquí.
+ *
+ * Sobrecarga para llamadores que ya tienen el [ProfileEntity] y su
+ * pestaña activa: construye la misma vista con
+ * [TabProfileEntity.from].
+ */
+@Composable
+fun ProfileEditorDialog(
+    profile: ProfileEntity,
+    activeTab: TabEntity?,
+    suggestedSlot: Int,
+    allProfiles: List<TabProfileEntity> = emptyList(),
+    savedProxies: List<SavedProxyEntity> = emptyList(),
+    onDismiss: () -> Unit,
+    onSave: (NewTabProfileConfig) -> Unit,
+    onSaveProxyToBank: (SavedProxyEntity) -> Unit = {},
+    onAnalyzeSession: ((TabProfileEntity) -> Unit)? = null,
+    onResetSitePermissions: ((TabProfileEntity, (Int) -> Unit) -> Unit)? = null,
+    onOpenHistory: ((TabProfileEntity) -> Unit)? = null,
+    onDeleteProfile: ((TabProfileEntity) -> Unit)? = null
+) {
+    ProfileEditorDialog(
+        tab = TabProfileEntity.from(profile, activeTab),
+        suggestedSlot = suggestedSlot,
+        allProfiles = allProfiles,
+        savedProxies = savedProxies,
+        onDismiss = onDismiss,
+        onSave = onSave,
+        onSaveProxyToBank = onSaveProxyToBank,
+        onAnalyzeSession = onAnalyzeSession,
+        onResetSitePermissions = onResetSitePermissions,
+        onOpenHistory = onOpenHistory,
+        onDeleteProfile = onDeleteProfile
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfileEditorDialog(

@@ -53,6 +53,27 @@ class TabRepository(
     suspend fun getProfileWithTabs(profileId: String): ProfileWithTabs? =
         profileDao.getProfileWithTabsById(profileId)
 
+    /** Una pestaña por su id (para resolver pestaña -> perfil origen). */
+    suspend fun getTabById(tabId: String): TabEntity? =
+        tabDao.getTabById(tabId)
+
+    /** Pestañas de un perfil, observadas (la cuadrícula del perfil activo). */
+    fun observeTabsForProfile(profileId: String): Flow<List<TabEntity>> =
+        tabDao.observeTabsForProfile(profileId)
+
+    /**
+     * Marca una pestaña como activa dentro de su perfil (Paso 4): la
+     * selección de la UI persiste en Room, así la navegación posterior
+     * ([updateNavigationState], que actualiza la pestaña activa del
+     * perfil) y el snapshot de cierre atribuyen a la pestaña que el
+     * usuario está viendo, no a la que quedó activa antes.
+     */
+    suspend fun setActiveTab(tabId: String) {
+        val tab = tabDao.getTabById(tabId) ?: return
+        tabDao.setActiveTab(tab.profileId, tabId)
+        profileDao.updateLastActiveTab(tab.profileId, tabId, System.currentTimeMillis())
+    }
+
     /**
      * Creates a child tab for target="_blank" / window.open(): a new
      * [TabEntity] DENTRO del perfil origen (Paso 2). Comparte el

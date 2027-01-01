@@ -50,6 +50,7 @@ import com.albert379v2.mlogin.browser.SitePermissionRequest
 import com.albert379v2.mlogin.browser.GeckoEngineManager
 import com.albert379v2.mlogin.browser.TabLiveState
 import com.albert379v2.mlogin.browser.WebPromptRequest
+import com.albert379v2.mlogin.data.TabProfileEntity
 import com.albert379v2.mlogin.ui.BrowserUiState
 import com.albert379v2.mlogin.ui.BrowserViewModel
 import com.albert379v2.mlogin.ui.components.BrowserTopBar
@@ -57,6 +58,7 @@ import com.albert379v2.mlogin.ui.components.ContextMenuDialog
 import com.albert379v2.mlogin.ui.components.HistoryDialog
 import com.albert379v2.mlogin.ui.components.CloseTabConfirmDialog
 import com.albert379v2.mlogin.ui.components.ProfileEditorDialog
+import com.albert379v2.mlogin.ui.components.ProfileTabGridScreen
 import com.albert379v2.mlogin.ui.components.ProfileTemplatesDialog
 import com.albert379v2.mlogin.ui.components.ProxyBankDialog
 import com.albert379v2.mlogin.ui.components.ProxyBlockLogDialog
@@ -109,8 +111,11 @@ internal fun MLoginRoot(
     val activeLiveState = activeTab?.let { uiState.liveStates[it.id] } ?: TabLiveState()
     // Fullscreen DOM de la pestaña visible: sin barra superior y con las
     // barras del sistema ocultas (modo inmersivo en MainActivity).
+    // fullScreenTabId lo reporta el motor con el id del PERFIL (sus
+    // delegates van por perfil), así que se compara con activeTab.id,
+    // no con activeTabId (id de pestaña, Paso 4).
     val isFullScreen = fullScreenTabId != null &&
-        fullScreenTabId == uiState.activeTabId && !uiState.showTabGrid
+        fullScreenTabId == activeTab?.id && !uiState.showTabGrid
 
     // Do NOT auto-launch profiles on startup: GeckoView sessions start only when the user
     // selects, restores, or creates a profile from the menu. The one
@@ -120,10 +125,16 @@ internal fun MLoginRoot(
     // instead of leaving a blank page. ensureTabSession is idempotent
     // and fail-closed for proxy profiles, so this is a no-op in normal
     // composition and never loads a proxy tab direct.
+    // Paso 4: activeTabToEnsure es la pestaña activa (TabEntity) y la
+    // sesión se asegura con (perfil, pestaña); setVisibleTab recibe el
+    // id de la pestaña.
     LaunchedEffect(uiState.activeTabId, uiState.showTabGrid, uiState.launchedTabIds) {
         val tabToEnsure = uiState.activeTabToEnsure
-        if (tabToEnsure != null) {
-            engineManager.ensureTabSession(tabToEnsure, activity, makeActive = true)
+        val profileToEnsure = uiState.activeTab
+        if (tabToEnsure != null && profileToEnsure != null) {
+            engineManager.ensureTabSession(
+                profileToEnsure, tabToEnsure, activity, makeActive = true
+            )
         } else {
             engineManager.setVisibleTab(uiState.activeTabId, uiState.showTabGrid)
         }
@@ -177,7 +188,7 @@ internal fun MLoginRoot(
             activeLiveState.canGoBack
     ) {
         when {
-            isFullScreen -> activeTab?.let { engineManager.exitFullScreen(it.id) }
+            isFullScreen -> uiState.activeTabId?.let { engineManager.exitFullScreen(it) }
             activeSitePermission != null ->
                 onSitePermissionDecision(activeSitePermission, false, false)
             activeContextMenu != null -> onContextMenuFinished(activeContextMenu)
@@ -193,14 +204,14 @@ internal fun MLoginRoot(
             uiState.closingTabConfirmation != null -> viewModel.dismissCloseTabConfirmation()
             uiState.newTabSetupSuggestedSlot != null -> viewModel.dismissNewTabSetup()
             uiState.findInPage.isActive -> {
-                activeTab?.let { engineManager.clearFindInPage(it.id) }
+                uiState.activeTabId?.let { engineManager.clearFindInPage(it) }
                 viewModel.closeFindInPage()
             }
             uiState.showTabGrid && uiState.canReturnToActiveTab -> {
                 viewModel.setTabGridVisible(false)
             }
-            activeTab != null && activeLiveState.canGoBack -> {
-                engineManager.goBack(activeTab.id)
+            uiState.activeTabId != null && activeLiveState.canGoBack -> {
+                uiState.activeTabId?.let { engineManager.goBack(it) }
             }
         }
     }
@@ -216,43 +227,71 @@ internal fun MLoginRoot(
                 .navigationBarsPadding()
         ) {
             if (!uiState.showTabGrid && !isFullScreen) {
+                // Paso 4: la barra opera sobre la PESTAÑA activa
+                // (uiState.activeTabId, id de pestaña) para todo lo que
+                // toca sesiones Gecko (loadUrl, reload, stop, atrás,
+                // adelante, find, desktop, limpiar datos, miniatura).
+                // activeTab sigue siendo la vista del PERFIL (proxy,
+                // nombre, URL de reserva) para mostrar y para los
+                // diálogos, que editan el perfil.
                 BrowserTopBar(
                 activeTab = activeTab,
                 liveState = activeLiveState,
-                openTabCount = uiState.openTabs.size,
+                openTabCount = uiState.activeProfileTabs.size,
                 canCreateNewTab = uiState.canCreateNewTab,
                 findInPage = uiState.findInPage,
                 onSubmitUrl = { url ->
-                    activeTab?.let { engineManager.loadUrl(it.id, url) }
+                    uiState.activeTabId?.let { engineManager.loadUrl(it, url) }
                 },
                 onReloadOrStop = {
-                    activeTab?.let { tab ->
+                    uiState.activeTabId?.let { tabId ->
                         if (activeLiveState.isLoading) {
-                            engineManager.stop(tab.id)
+                            engineManager.stop(tabId)
                         } else {
-                            engineManager.reload(tab.id)
+                            engineManager.reload(tabId)
                         }
                     }
                 },
                 onGoBack = {
-                    activeTab?.let { engineManager.goBack(it.id) }
+                    uiState.activeTabId?.let { engineManager.goBack(it) }
                 },
                 onGoForward = {
-                    activeTab?.let { engineManager.goForward(it.id) }
+                    uiState.activeTabId?.let { engineManager.goForward(it) }
                 },
                 onOpenTabGrid = {
                     scope.launch {
-                        activeTab?.let { tab ->
-                            val bmp = engineManager.captureThumbnail(tab.id)
-                            if (bmp != null) {
-                                viewModel.saveCapturedThumbnail(tab.id, tab.profileDirName, bmp)
+                        uiState.activeTabId?.let { tabId ->
+                            val bmp = engineManager.captureThumbnail(tabId)
+                            if (bmp != null && activeTab != null) {
+                                viewModel.saveCapturedThumbnail(
+                                    tabId, activeTab.profileDirName, bmp
+                                )
                             }
                         }
                         viewModel.setTabGridVisible(true)
                     }
                 },
                 onNewIsolatedTab = {
-                    viewModel.requestNewTabSetup()
+                    // Dentro de un perfil activo, "Nueva pestaña" crea
+                    // una HIJA en ese perfil (Paso 4), no un perfil
+                    // nuevo; crear perfiles solo se hace desde la
+                    // lista de perfiles.
+                    val profile = activeTab
+                    val tabId = uiState.activeTabId
+                    if (profile != null && tabId != null) {
+                        viewModel.openChildTab(
+                            tabId, profile.toSearchEngine().homeUrl
+                        ) { child ->
+                            if (child != null) {
+                                engineManager.ensureTabSession(
+                                    profile, child, activity, makeActive = true
+                                )
+                                engineManager.setVisibleTab(child.id, false)
+                            }
+                        }
+                    } else {
+                        viewModel.requestNewTabSetup()
+                    }
                 },
                 onConfigureProxy = {
                     activeTab?.let { viewModel.openTabConfig(it) }
@@ -273,8 +312,10 @@ internal fun MLoginRoot(
                 onClearTabData = {
                     activeTab?.let { tab ->
                         viewModel.clearActiveTabData(tab) {
-                            engineManager.clearTabData(tab.id) {
-                                viewModel.purgeContextAfterGeckoClear(tab.contextId, tab.label)
+                            uiState.activeTabId?.let { tabId ->
+                                engineManager.clearTabData(tabId) {
+                                    viewModel.purgeContextAfterGeckoClear(tab.contextId, tab.label)
+                                }
                             }
                         }
                     }
@@ -282,7 +323,9 @@ internal fun MLoginRoot(
                 onToggleDesktopSite = {
                     activeTab?.let { tab ->
                         viewModel.toggleDesktopMode(tab.id) { enabled ->
-                            engineManager.setDesktopMode(tab.id, enabled)
+                            uiState.activeTabId?.let { tabId ->
+                                engineManager.setDesktopMode(tabId, enabled)
+                            }
                         }
                     }
                 },
@@ -327,39 +370,39 @@ internal fun MLoginRoot(
                 },
                 onFindQueryChange = { query ->
                     viewModel.updateFindQuery(query)
-                    activeTab?.let { tab ->
+                    uiState.activeTabId?.let { tabId ->
                         if (query.isEmpty()) {
-                            engineManager.clearFindInPage(tab.id)
+                            engineManager.clearFindInPage(tabId)
                             viewModel.updateFindMatches(0, 0)
                         } else {
-                            engineManager.findInPage(tab.id, query, backwards = false) { cur, tot ->
+                            engineManager.findInPage(tabId, query, backwards = false) { cur, tot ->
                                 viewModel.updateFindMatches(cur, tot)
                             }
                         }
                     }
                 },
                 onFindNext = {
-                    activeTab?.let { tab ->
+                    uiState.activeTabId?.let { tabId ->
                         val q = uiState.findInPage.query
                         if (q.isNotEmpty()) {
-                            engineManager.findInPage(tab.id, null, backwards = false) { cur, tot ->
+                            engineManager.findInPage(tabId, null, backwards = false) { cur, tot ->
                                 viewModel.updateFindMatches(cur, tot)
                             }
                         }
                     }
                 },
                 onFindPrevious = {
-                    activeTab?.let { tab ->
+                    uiState.activeTabId?.let { tabId ->
                         val q = uiState.findInPage.query
                         if (q.isNotEmpty()) {
-                            engineManager.findInPage(tab.id, null, backwards = true) { cur, tot ->
+                            engineManager.findInPage(tabId, null, backwards = true) { cur, tot ->
                                 viewModel.updateFindMatches(cur, tot)
                             }
                         }
                     }
                 },
                     onCloseFindInPage = {
-                        activeTab?.let { engineManager.clearFindInPage(it.id) }
+                        uiState.activeTabId?.let { engineManager.clearFindInPage(it) }
                         viewModel.closeFindInPage()
                     }
                 )
@@ -382,93 +425,172 @@ internal fun MLoginRoot(
             )
         }
 
-        // 2-Column Dark Tab Manager Grid Overlay (opaque surface prevents bleed/click-through)
+        // Grid overlay (opaque surface prevents bleed/click-through).
+        // Paso 4, tres niveles visibles:
+        // a. Sin perfil activo: lista de PERFILES (TabManagerGridScreen).
+        // b. Con perfil activo y cuadrícula abierta: solo las PESTAÑAS
+        //    de ese perfil (ProfileTabGridScreen).
+        // c. Sin cuadrícula: el navegador (BrowserTopBar + GeckoView).
         if (uiState.showTabGrid) {
             Surface(
                 color = ObsidianBg,
                 modifier = Modifier.fillMaxSize()
             ) {
-                TabManagerGridScreen(
-                    openTabs = uiState.openTabs,
-                    archivedProfiles = uiState.archivedProfiles,
-                    activeTabId = uiState.activeTabId,
-                    launchedTabIds = uiState.launchedTabIds,
-                    suspendedTabIds = uiState.suspendedTabIds,
-                    canReturnToActiveTab = uiState.canReturnToActiveTab,
-                    liveStates = uiState.liveStates,
-                    thumbnails = uiState.thumbnails,
-                    canCreateNewTab = uiState.canCreateNewTab,
-                    onSelectTab = { tab ->
-                        viewModel.selectAndPrepareTab(tab) { prepared ->
-                            engineManager.ensureTabSession(prepared, activity, makeActive = true)
-                            engineManager.setVisibleTab(prepared.id, false)
-                            viewModel.ensureInitialHealthCheckIfNeeded(prepared) { target ->
-                                engineManager.runBackgroundCheckMyIp(target, activity)
-                            }
-                        }
-                    },
-                    onCreateNewTab = {
-                        viewModel.requestNewTabSetup()
-                    },
-                    onRequestCloseTab = { tab ->
-                        viewModel.requestCloseTab(tab)
-                    },
-                    onEditTabConfig = { tab ->
-                        viewModel.openTabConfig(tab)
-                    },
-                    onRestoreArchived = { archived ->
-                        viewModel.restoreArchivedProfile(archived.id) { restored ->
-                            engineManager.ensureTabSession(restored, activity, makeActive = true)
-                            engineManager.setVisibleTab(restored.id, false)
-                            viewModel.ensureInitialHealthCheckIfNeeded(restored) { target ->
-                                engineManager.runBackgroundCheckMyIp(target, activity)
-                            }
-                        }
-                    },
-                    onEditArchived = { archived ->
-                        viewModel.openTabConfig(archived)
-                    },
-                    onDeleteArchived = { archived ->
-                        viewModel.deleteArchivedProfile(archived.id) { deleted, hasRemaining, contextStillUsed ->
-                            // A sibling child tab may share this contextId;
-                            // clearing it would wipe the sibling's data.
-                            if (!contextStillUsed) {
-                                engineManager.clearContextStorageOnly(
-                                    contextId = deleted.contextId,
-                                    hasRemainingProfiles = hasRemaining
-                                ) {
-                                    viewModel.purgeContextAfterGeckoClear(deleted.contextId, deleted.label)
+                val activeProfile = uiState.activeTab
+                if (activeProfile != null) {
+                    ProfileTabGridScreen(
+                        profile = activeProfile,
+                        tabs = uiState.activeProfileTabs,
+                        activeTabId = uiState.activeTabId,
+                        launchedTabIds = uiState.launchedTabIds,
+                        suspendedTabIds = uiState.suspendedTabIds,
+                        activeTabLiveState = activeLiveState,
+                        thumbnails = uiState.thumbnails,
+                        canCreateNewTab = uiState.canCreateNewTab,
+                        canReturnToActiveTab = uiState.canReturnToActiveTab,
+                        onSelectTab = { tab ->
+                            viewModel.selectAndPrepareTab(tab, activeProfile) { selected ->
+                                engineManager.ensureTabSession(
+                                    activeProfile, selected, activity, makeActive = true
+                                )
+                                engineManager.setVisibleTab(selected.id, false)
+                                viewModel.ensureInitialHealthCheckIfNeeded(activeProfile) { target ->
+                                    engineManager.runBackgroundCheckMyIp(target, activity)
                                 }
                             }
+                        },
+                        onCloseTab = { tab ->
+                            viewModel.closeTabInProfile(tab.id) { _, newActiveTab ->
+                                engineManager.closeTabSession(
+                                    tab.id, clearContextStorage = false
+                                )
+                                if (newActiveTab != null) {
+                                    engineManager.ensureTabSession(
+                                        activeProfile, newActiveTab, activity, makeActive = true
+                                    )
+                                    engineManager.setVisibleTab(newActiveTab.id, false)
+                                }
+                            }
+                        },
+                        onCreateNewTab = {
+                            val tabId = uiState.activeTabId
+                            if (tabId != null) {
+                                viewModel.openChildTab(
+                                    tabId, activeProfile.toSearchEngine().homeUrl
+                                ) { child ->
+                                    if (child != null) {
+                                        engineManager.ensureTabSession(
+                                            activeProfile, child, activity, makeActive = true
+                                        )
+                                        engineManager.setVisibleTab(child.id, false)
+                                    }
+                                }
+                            }
+                        },
+                        onBackToProfiles = {
+                            // Volver a la lista de perfiles: stop en
+                            // silencio (snapshot, sin borrar) y mostrar
+                            // la lista; onProfileClosed pone el grid.
+                            viewModel.stopProfile(activeProfile.id) { snapshot ->
+                                engineManager.closeProfileSessions(
+                                    tabIds = snapshot.tabIds,
+                                    contextId = snapshot.contextId,
+                                    clearContextStorage = false,
+                                    hasRemainingProfiles = true
+                                )
+                            }
+                        },
+                        onReturnToActiveTab = {
+                            viewModel.setTabGridVisible(false)
                         }
-                    },
-                    onReturnToActiveTab = {
-                        viewModel.setTabGridVisible(false)
-                    },
-                    onOpenProxyBank = {
-                        viewModel.openProxyBank()
-                    },
-                    savedProxyCount = savedProxies.size,
-                    onCloneProfile = { tab ->
-                        viewModel.cloneProfile(tab)
-                    },
-                    onSaveOrganization = { tab, folder, tags, status, pinned ->
-                        viewModel.saveOrganization(
-                            tabId = tab.id,
-                            folderName = folder,
-                            tagsInput = tags,
-                            statusLabel = status,
-                            isPinned = pinned
-                        )
-                    },
-                    onOpenTemplates = {
-                        viewModel.openTemplates()
-                    },
-                    templateCount = profileTemplates.size,
-                    onSaveAsTemplate = { tab, templateName ->
-                        viewModel.saveTemplateFromProfile(tab, templateName)
-                    }
-                )
+                    )
+                } else {
+                    TabManagerGridScreen(
+                        openTabs = uiState.openTabs,
+                        archivedProfiles = uiState.archivedProfiles,
+                        activeProfileId = uiState.activeProfileId,
+                        canReturnToActiveTab = uiState.canReturnToActiveTab,
+                        liveStates = uiState.liveStates,
+                        thumbnails = uiState.thumbnails,
+                        canCreateNewProfile = uiState.canCreateNewProfile,
+                        onSelectTab = { tab ->
+                            viewModel.launchProfile(tab.id) { launched ->
+                                val prepared = TabProfileEntity.from(launched)
+                                val active = launched.activeTab()
+                                if (active != null) {
+                                    engineManager.ensureTabSession(
+                                        prepared, active, activity, makeActive = true
+                                    )
+                                    engineManager.setVisibleTab(active.id, false)
+                                    viewModel.ensureInitialHealthCheckIfNeeded(prepared) { target ->
+                                        engineManager.runBackgroundCheckMyIp(target, activity)
+                                    }
+                                }
+                            }
+                        },
+                        onCreateNewTab = {
+                            viewModel.requestNewTabSetup()
+                        },
+                        onRequestCloseTab = { tab ->
+                            viewModel.requestCloseTab(tab)
+                        },
+                        onEditTabConfig = { tab ->
+                            viewModel.openTabConfig(tab)
+                        },
+                        onRestoreArchived = { archived ->
+                            viewModel.restoreArchivedProfile(archived.id) { restored ->
+                                engineManager.ensureTabSession(restored, activity, makeActive = true)
+                                engineManager.setVisibleTab(restored.activeTabId, false)
+                                viewModel.ensureInitialHealthCheckIfNeeded(restored) { target ->
+                                    engineManager.runBackgroundCheckMyIp(target, activity)
+                                }
+                            }
+                        },
+                        onEditArchived = { archived ->
+                            viewModel.openTabConfig(archived)
+                        },
+                        onDeleteArchived = { archived ->
+                            viewModel.deleteArchivedProfile(archived.id) { deleted, hasRemaining, contextStillUsed ->
+                                // A sibling child tab may share this contextId;
+                                // clearing it would wipe the sibling's data.
+                                if (!contextStillUsed) {
+                                    engineManager.clearContextStorageOnly(
+                                        contextId = deleted.contextId,
+                                        hasRemainingProfiles = hasRemaining
+                                    ) {
+                                        viewModel.purgeContextAfterGeckoClear(deleted.contextId, deleted.label)
+                                    }
+                                }
+                            }
+                        },
+                        onReturnToActiveTab = {
+                            viewModel.setTabGridVisible(false)
+                        },
+                        onOpenProxyBank = {
+                            viewModel.openProxyBank()
+                        },
+                        savedProxyCount = savedProxies.size,
+                        onCloneProfile = { tab ->
+                            viewModel.cloneProfile(tab)
+                        },
+                        onSaveOrganization = { tab, folder, tags, status, pinned ->
+                            viewModel.saveOrganization(
+                                tabId = tab.id,
+                                folderName = folder,
+                                tagsInput = tags,
+                                statusLabel = status,
+                                isPinned = pinned
+                            )
+                        },
+                        onOpenTemplates = {
+                            viewModel.openTemplates()
+                        },
+                        templateCount = profileTemplates.size,
+                        onSaveAsTemplate = { tab, templateName ->
+                            viewModel.saveTemplateFromProfile(tab, templateName)
+                        }
+                    )
+                }
             }
         }
 
@@ -551,15 +673,15 @@ internal fun MLoginRoot(
                     viewModel.dismissTabConfig()
                     if (target != null) {
                         if (target.isOpen) {
-                            viewModel.selectTab(target.id)
+                            viewModel.selectTab(target.activeTabId)
                             engineManager.ensureTabSession(target, activity, makeActive = true)
-                            engineManager.setVisibleTab(target.id, false)
-                            engineManager.loadUrl(target.id, "https://checkmyip.com/es")
+                            engineManager.setVisibleTab(target.activeTabId, false)
+                            engineManager.loadUrl(target.activeTabId, "https://checkmyip.com/es")
                         } else {
                             viewModel.restoreArchivedProfile(target.id) { restored ->
                                 engineManager.ensureTabSession(restored, activity, makeActive = true)
-                                engineManager.setVisibleTab(restored.id, false)
-                                engineManager.loadUrl(restored.id, "https://checkmyip.com/es")
+                                engineManager.setVisibleTab(restored.activeTabId, false)
+                                engineManager.loadUrl(restored.activeTabId, "https://checkmyip.com/es")
                             }
                         }
                     }
@@ -604,7 +726,7 @@ internal fun MLoginRoot(
                 onSave = { config ->
                     viewModel.createNewTabWithConfig(config) { created ->
                         engineManager.ensureTabSession(created, activity, makeActive = true)
-                        engineManager.setVisibleTab(created.id, false)
+                        engineManager.setVisibleTab(created.activeTabId, false)
                         viewModel.ensureInitialHealthCheckIfNeeded(created) { target ->
                             engineManager.runBackgroundCheckMyIp(target, activity)
                         }
@@ -713,17 +835,17 @@ internal fun MLoginRoot(
                 onOpenEntry = { url ->
                     viewModel.dismissHistory()
                     if (profile.isOpen) {
-                        viewModel.selectTab(profile.id)
+                        viewModel.selectTab(profile.activeTabId)
                         engineManager.ensureTabSession(profile, activity, makeActive = true)
-                        engineManager.setVisibleTab(profile.id, false)
-                        engineManager.loadUrl(profile.id, url)
+                        engineManager.setVisibleTab(profile.activeTabId, false)
+                        engineManager.loadUrl(profile.activeTabId, url)
                     } else {
                         viewModel.restoreArchivedProfile(profile.id) { restored ->
                             engineManager.ensureTabSession(
                                 restored, activity, makeActive = true
                             )
-                            engineManager.setVisibleTab(restored.id, false)
-                            engineManager.loadUrl(restored.id, url)
+                            engineManager.setVisibleTab(restored.activeTabId, false)
+                            engineManager.loadUrl(restored.activeTabId, url)
                         }
                     }
                 },
@@ -750,7 +872,12 @@ internal fun MLoginRoot(
                     onContextMenuFinished(request)
                     val sourceProfile =
                         uiState.openTabs.firstOrNull { it.id == request.tabId }
-                    viewModel.openChildTab(request.tabId, uri) { child ->
+                    // request.tabId lo reporta el motor con el id del
+                    // PERFIL; la hija se abre desde la pestaña activa
+                    // de ese perfil (o el id del perfil como respaldo,
+                    // que openChildTab también resuelve).
+                    val sourceTabId = sourceProfile?.activeTabId ?: request.tabId
+                    viewModel.openChildTab(sourceTabId, uri) { child ->
                         if (child != null && sourceProfile != null) {
                             engineManager.ensureTabSession(
                                 sourceProfile, child, activity, makeActive = true
@@ -762,15 +889,15 @@ internal fun MLoginRoot(
                 onOpenInProfile = { profile, uri ->
                     onContextMenuFinished(request)
                     if (profile.isOpen) {
-                        viewModel.selectTab(profile.id)
+                        viewModel.selectTab(profile.activeTabId)
                         engineManager.ensureTabSession(profile, activity, makeActive = true)
-                        engineManager.setVisibleTab(profile.id, false)
-                        engineManager.loadUrl(profile.id, uri)
+                        engineManager.setVisibleTab(profile.activeTabId, false)
+                        engineManager.loadUrl(profile.activeTabId, uri)
                     } else {
                         viewModel.restoreArchivedProfile(profile.id) { restored ->
                             engineManager.ensureTabSession(restored, activity, makeActive = true)
-                            engineManager.setVisibleTab(restored.id, false)
-                            engineManager.loadUrl(restored.id, uri)
+                            engineManager.setVisibleTab(restored.activeTabId, false)
+                            engineManager.loadUrl(restored.activeTabId, uri)
                         }
                     }
                 },
@@ -785,7 +912,10 @@ internal fun MLoginRoot(
                 },
                 onSaveImage = { uri ->
                     onContextMenuFinished(request)
-                    engineManager.saveImage(request.tabId, uri, request.pageUri)
+                    // saveImage busca la sesión por id de PESTAÑA;
+                    // request.tabId es el id del perfil (delegates).
+                    val tabId = sourceTab?.activeTabId ?: request.tabId
+                    engineManager.saveImage(tabId, uri, request.pageUri)
                 },
                 onCopyImageAddress = { uri ->
                     onContextMenuFinished(request)

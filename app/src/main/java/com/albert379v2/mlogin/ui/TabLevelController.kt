@@ -49,41 +49,58 @@ class TabLevelController(
     /** Mensaje de límite alcanzado (lo compone el ViewModel, que tiene los recursos). */
     private val onTabLimitReached: () -> Unit
 ) {
+    /**
+     * Activa una pestaña por su id de PESTAÑA ([TabEntity.id], Paso 4):
+     * la pestaña pasa a ser la visible y la activa en Room (así la
+     * navegación posterior y el snapshot atribuyen a ella). El perfil
+     * activo sigue en [ProfileLifecycleController.activeProfileId].
+     */
     fun selectTab(tabId: String) {
         activeTabId.value = tabId
         launchedTabIds.update { it + tabId }
         showTabGrid.value = false
         findInPage.value = FindInPageState()
+        scope.launch {
+            navigationWriteMutex.withLock {
+                tabs.setActiveTab(tabId)
+            }
+        }
     }
 
     /**
-     * Opens a tab from the grid. If the tab has not been launched yet in this
-     * session AND has any "Basado en IP" setting, resolves exit IP data first
-     * ("Preparando perfil…") before activating the GeckoView session. Switching
-     * between already-launched tabs stays instant.
+     * Opens a tab from the profile tab grid. If the tab has not been
+     * launched yet in this session AND its profile has any "Basado en
+     * IP" setting, resolves exit IP data first ("Preparando perfil…")
+     * before activating the GeckoView session. Switching between
+     * already-launched tabs stays instant. The IP sync is per PROFILE
+     * ([profile]); the tab itself only carries URL/title.
      */
     fun selectAndPrepareTab(
-        tab: TabProfileEntity,
-        onReady: (TabProfileEntity) -> Unit
+        tab: TabEntity,
+        profile: TabProfileEntity,
+        onReady: (TabEntity) -> Unit
     ) {
         val needsFirstLaunchSync = tab.id !in launchedTabIds.value &&
-            ProfileIpSyncRules.needsIpSync(tab)
+            ProfileIpSyncRules.needsIpSync(profile)
         if (!needsFirstLaunchSync) {
             selectTab(tab.id)
             onReady(tab)
             return
         }
-        lifecycle.runWithPreLaunchSync(tab) { prepared ->
-            selectTab(prepared.id)
-            onReady(prepared)
+        lifecycle.runWithPreLaunchSync(profile) {
+            selectTab(tab.id)
+            onReady(tab)
         }
     }
 
     /**
      * Opens a child tab when the USER asks for one (long-press menu ->
-     * "Abrir en pestaña hija"). La hija es una [TabEntity] DENTRO del
-     * perfil origen (mismo contextId/proxy/cookies), no un perfil
-     * nuevo. [onCreated] recibe la pestaña creada (o null si hay que
+     * "Abrir en pestaña hija", o "Nueva pestaña" dentro del perfil
+     * activo). La hija es una [TabEntity] DENTRO del perfil origen
+     * (mismo contextId/proxy/cookies), no un perfil nuevo. [sourceTabId]
+     * es el id de la pestaña origen (Paso 4); el perfil se resuelve
+     * desde ella. La hija pasa a ser la pestaña activa visible.
+     * [onCreated] recibe la pestaña creada (o null si hay que
      * rechazarla: límite de 10 pestañas por perfil u origen
      * desaparecido); quien llama asegura su sesión Gecko con
      * `ensureTabSession(perfil, hija)`.
@@ -94,7 +111,9 @@ class TabLevelController(
         onCreated: (TabEntity?) -> Unit
     ) {
         scope.launch {
-            val source = profiles.getProfileById(sourceTabId)
+            val sourceTab = tabs.getTabById(sourceTabId)
+            val source = sourceTab?.let { profiles.getProfileById(it.profileId) }
+                ?: profiles.getProfileById(sourceTabId)
             if (source == null) {
                 onCreated(null)
                 return@launch
@@ -105,6 +124,7 @@ class TabLevelController(
                 onCreated(null)
                 return@launch
             }
+            activeTabId.value = child.id
             launchedTabIds.update { it + child.id }
             showTabGrid.value = false
             findInPage.value = FindInPageState()
@@ -114,17 +134,40 @@ class TabLevelController(
 
     /**
      * Cierra UNA pestaña dentro de su perfil (no el perfil). Limpia su
-     * estado vivo de la UI; si era la pestaña activa, el host debe
-     * activar otra (el repositorio ya reasignó la activa en Room).
+     * estado vivo de la UI; si era la pestaña activa, activa otra del
+     * mismo perfil (la que el repositorio marcó activa al cerrar) y la
+     * devuelve en [onClosed] como `newActiveTab`; si no queda ninguna,
+     * `newActiveTab` es null y se vuelve a la cuadrícula de pestañas
+     * del perfil.
      */
-    fun closeTabInProfile(tabId: String, onClosed: (TabEntity?) -> Unit) {
+    fun closeTabInProfile(
+        tabId: String,
+        onClosed: (closed: TabEntity?, newActiveTab: TabEntity?) -> Unit
+    ) {
         scope.launch {
+            val wasActive = tabId == activeTabId.value
             val closed = tabs.closeTabInProfile(tabId)
             if (closed != null) {
                 launchedTabIds.update { it - tabId }
-                liveStates.update { it - tabId }
+                // liveStates va por id de PERFIL (los delegates del motor
+                // reportan con el id del perfil): su limpieza la hace el
+                // ViewModel con closed.profileId.
             }
-            onClosed(closed)
+            val newActiveTab = if (closed != null && wasActive) {
+                val next = tabs.getActiveTabForProfile(closed.profileId)
+                if (next != null) {
+                    activeTabId.value = next.id
+                    launchedTabIds.update { it + next.id }
+                    showTabGrid.value = false
+                } else {
+                    activeTabId.value = null
+                    showTabGrid.value = true
+                }
+                next
+            } else {
+                null
+            }
+            onClosed(closed, newActiveTab)
         }
     }
 

@@ -105,6 +105,16 @@ data class TabProfileEntity(
         password = proxyPassword
     )
 
+    /**
+     * Id de la pestaña activa de este perfil (Paso 4): `lastActiveTabId`
+     * si Room lo tiene, o la pestaña principal determinista
+     * ([ProfileEntity.tabIdFor]). Los llamadores de la UI que necesitan
+     * el id de PESTAÑA (sesiones Gecko, `loadUrl`, `setVisibleTab`)
+     * usan esto, no [id] (que es el id del PERFIL).
+     */
+    val activeTabId: String
+        get() = lastActiveTabId ?: ProfileEntity.tabIdFor(id)
+
     fun toDevicePreset(): DevicePreset = DevicePreset.fromString(devicePreset)
 
     fun toProfileLocale(): ProfileLocale = ProfileLocale.fromCode(localeCode)

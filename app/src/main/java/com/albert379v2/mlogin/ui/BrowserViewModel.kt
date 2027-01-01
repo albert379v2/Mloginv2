@@ -47,6 +47,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -130,21 +132,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         scope = viewModelScope,
         profiles = repository.profileRepository,
         host = object : ProfileLifecycleController.Host {
-            override fun onProfileLaunched(profileId: String) {
-                activeTabIdFlow.value = profileId
-                launchedTabIdsFlow.update { it + profileId }
+            /**
+             * Pestaña activa inicial del perfil lanzado (Paso 4): su
+             * pestaña activa en Room, o su pestaña principal si no
+             * tiene. `launchedTabIds` guarda ids de PESTAÑA, no de
+             * perfil; el perfil activo va en `activeProfileId`.
+             */
+            override fun onProfileLaunched(launched: ProfileWithTabs) {
+                val view = TabProfileEntity.from(launched)
+                val tabId = view.activeTabId
+                activeTabIdFlow.value = tabId
+                launchedTabIdsFlow.update { it + tabId }
                 showTabGridFlow.value = false
                 findInPageFlow.value = FindInPageState()
             }
 
             override fun onProfileClosed(snapshot: ProfileRepository.ProfileSnapshot) {
-                launchedTabIdsFlow.update { it - snapshot.tabIds.toSet() - snapshot.profileId }
+                launchedTabIdsFlow.update { it - snapshot.tabIds.toSet() }
                 suspendedTabIdsFlow.update { it - snapshot.tabIds.toSet() }
-                liveStatesFlow.update { map -> map.filterKeys { it !in snapshot.tabIds } }
+                liveStatesFlow.update { map -> map.filterKeys { it != snapshot.profileId } }
                 thumbnailsFlow.update { map ->
                     map.filterKeys { it !in snapshot.tabIds && it != snapshot.profileId }
                 }
-                if (activeTabIdFlow.value == snapshot.profileId) {
+                if (activeTabIdFlow.value in snapshot.tabIds) {
                     activeTabIdFlow.value = null
                     showTabGridFlow.value = true
                 }
@@ -153,12 +163,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             override fun showStatus(message: String) {
                 statusMessageFlow.value = message
             }
-        },
-        launchedTabIds = launchedTabIdsFlow
+        }
     )
 
     /** Perfil activo (lo posee el controlador de nivel perfil). */
     val activeProfileId: StateFlow<String?> get() = lifecycleController.activeProfileId
+
+    /**
+     * Pestañas del perfil activo (Paso 4): se observan con
+     * [TabRepository.observeTabsForProfile] mientras hay un perfil
+     * activo; sin perfil activo, lista vacía. Es la fuente de la
+     * cuadrícula de pestañas del perfil.
+     */
+    private val activeProfileTabsFlow: StateFlow<List<TabEntity>> =
+        lifecycleController.activeProfileId.flatMapLatest { profileId ->
+            if (profileId == null) {
+                flowOf(emptyList())
+            } else {
+                tabRepository.observeTabsForProfile(profileId)
+                    .catch { emit(emptyList()) }
+            }
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
 
     private val tabController = TabLevelController(
         scope = viewModelScope,
@@ -488,19 +517,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         repository.openTabs.guardDatabaseErrors(),
         repository.archivedProfiles.guardDatabaseErrors(),
         navigationSlicesFlow,
-        modalSlicesFlow
-    ) { openTabs, archived, nav, modal ->
-        val resolvedActiveId = nav.activeTabId?.takeIf { id -> openTabs.any { it.id == id } }
+        modalSlicesFlow,
+        lifecycleController.activeProfileId,
+        activeProfileTabsFlow
+    ) { openTabs, archived, nav, modal, activeProfileId, activeProfileTabs ->
+        // activeTabId guarda el id de la PESTAÑA activa (Paso 4): vale
+        // si esa pestaña se lanzó en esta sesión; la existencia en Room
+        // la verifica activeTabEntity (abajo).
+        val resolvedActiveId = nav.activeTabId?.takeIf { id -> id in nav.launchedTabIds }
+        val activeTabEntity = activeProfileTabs.firstOrNull { it.id == resolvedActiveId }
         BrowserUiState(
             openTabs = openTabs,
             archivedProfiles = archived,
             activeTabId = resolvedActiveId,
-            launchedTabIds = nav.launchedTabIds.filter { id -> openTabs.any { it.id == id } }.toSet(),
-            showTabGrid = nav.showTabGrid || resolvedActiveId == null || openTabs.isEmpty(),
+            launchedTabIds = nav.launchedTabIds,
+            showTabGrid = nav.showTabGrid || resolvedActiveId == null,
             liveStates = nav.liveStates,
             thumbnails = nav.thumbnails,
-            suspendedTabIds = nav.suspendedTabIds
-                .filter { id -> openTabs.any { it.id == id } }.toSet(),
+            suspendedTabIds = nav.suspendedTabIds,
             editingTab = modal.editingTab,
             renamingTab = modal.renamingTab,
             closingTabConfirmation = modal.closingTab,
@@ -508,7 +542,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             findInPage = modal.findInPage,
             statusMessage = modal.statusMessage,
             isInitialized = modal.initialized,
-            databaseError = modal.databaseError
+            databaseError = modal.databaseError,
+            activeProfileId = activeProfileId,
+            activeProfileTabs = activeProfileTabs,
+            activeTabEntity = activeTabEntity
         )
     }.stateIn(
         scope = viewModelScope,
@@ -538,12 +575,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // --- Nivel pestaña (Paso 3): delega en TabLevelController ---------
+    /** Activa una pestaña por su id de PESTAÑA (Paso 4). */
     fun selectTab(tabId: String) = tabController.selectTab(tabId)
 
+    /**
+     * Activa una pestaña de la cuadrícula del perfil: [tab] es la
+     * pestaña ([TabEntity]) y [profile] su perfil (para el IP sync
+     * previo al primer lanzamiento). [onReady] recibe la pestaña.
+     */
     fun selectAndPrepareTab(
-        tab: TabProfileEntity,
-        onReady: (TabProfileEntity) -> Unit
-    ) = tabController.selectAndPrepareTab(tab, onReady)
+        tab: TabEntity,
+        profile: TabProfileEntity,
+        onReady: (TabEntity) -> Unit
+    ) = tabController.selectAndPrepareTab(tab, profile, onReady)
 
     // --- Nivel perfil (Paso 3): delega en ProfileLifecycleController ----
     /** Lanza un perfil (lo marca ACTIVE, restaura sus pestañas por URL). */
@@ -627,7 +671,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun requestNewTabSetup() {
         viewModelScope.launch {
-            if (!uiState.value.canCreateNewTab) {
+            if (!uiState.value.canCreateNewProfile) {
                 statusMessageFlow.value = getApplication<Application>().getString(R.string.tab_limit_reached)
                 return@launch
             }
@@ -650,20 +694,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 statusMessageFlow.value = getApplication<Application>().getString(R.string.tab_limit_reached)
                 return@launch
             }
-            if (ProfileIpSyncRules.needsIpSync(created)) {
-                runWithPreLaunchSync(created) { prepared ->
-                    activeTabIdFlow.value = prepared.id
-                    launchedTabIdsFlow.update { it + prepared.id }
-                    showTabGridFlow.value = false
-                    findInPageFlow.value = FindInPageState()
-                    onCreated(prepared)
-                }
-            } else {
-                activeTabIdFlow.value = created.id
-                launchedTabIdsFlow.update { it + created.id }
-                showTabGridFlow.value = false
-                findInPageFlow.value = FindInPageState()
-                onCreated(created)
+            // La activación pasa por el controlador de nivel perfil
+            // (Paso 4): marca activeProfileId, hace el IP sync previo
+            // si toca y activa la pestaña principal en la UI.
+            lifecycleController.launchProfile(created.id) { launched ->
+                onCreated(TabProfileEntity.from(launched))
             }
         }
     }
@@ -1255,12 +1290,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val closed = repository.closeTab(tabId, wipeData)
             closingTabFlow.value = null
             if (closed != null) {
-                launchedTabIdsFlow.update { it - tabId - tabIds.toSet() }
+                launchedTabIdsFlow.update { it - tabIds.toSet() }
                 if (wipeData) {
                     thumbnailsFlow.update { it - tabId - tabIds.toSet() }
-                    liveStatesFlow.update { map -> map.filterKeys { it !in tabIds } }
+                    // liveStates va por id de PERFIL (los delegates del
+                    // motor reportan con el id del perfil).
+                    liveStatesFlow.update { map -> map - closed.id }
                 }
-                if (activeTabIdFlow.value == tabId) {
+                if (activeTabIdFlow.value in tabIds) {
                     activeTabIdFlow.value = null
                     showTabGridFlow.value = true
                 }
@@ -1289,18 +1326,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.loadThumbnail(restored.profileDirName)?.let { bmp ->
                 thumbnailsFlow.update { it + (restored.id to bmp) }
             }
-            if (ProfileIpSyncRules.needsIpSync(restored)) {
-                runWithPreLaunchSync(restored) { prepared ->
-                    activeTabIdFlow.value = prepared.id
-                    launchedTabIdsFlow.update { it + prepared.id }
-                    showTabGridFlow.value = false
-                    onRestored(prepared)
-                }
-            } else {
-                activeTabIdFlow.value = restored.id
-                launchedTabIdsFlow.update { it + restored.id }
-                showTabGridFlow.value = false
-                onRestored(restored)
+            // La activación pasa por el controlador de nivel perfil
+            // (Paso 4): marca activeProfileId, hace el IP sync previo
+            // si toca y activa la pestaña principal en la UI.
+            lifecycleController.launchProfile(restored.id) { launched ->
+                onRestored(TabProfileEntity.from(launched))
             }
         }
     }
@@ -1315,7 +1345,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     ) {
         viewModelScope.launch {
             val deleted = repository.deleteArchivedProfile(tabId)
-            launchedTabIdsFlow.update { it - tabId }
             thumbnailsFlow.update { it - tabId }
             liveStatesFlow.update { it - tabId }
             if (deleted != null) {
@@ -1338,7 +1367,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun onNavigationCapabilitiesChanged(tabId: String, canGoBack: Boolean, canGoForward: Boolean) =
         tabController.onNavigationCapabilitiesChanged(tabId, canGoBack, canGoForward)
 
-    /** Cierra UNA pestaña dentro de su perfil (nivel pestaña, Paso 3; la UI la usará en el Paso 4). */
-    fun closeTabInProfile(tabId: String, onClosed: (TabEntity?) -> Unit) =
-        tabController.closeTabInProfile(tabId, onClosed)
+    /**
+     * Cierra UNA pestaña dentro de su perfil (nivel pestaña, Paso 4).
+     * [onClosed] recibe la pestaña cerrada y, si era la activa, la
+     * pestaña que quedó activa en su lugar (o null si no queda
+     * ninguna); quien llama cierra su sesión Gecko y, si hay otra
+     * activa, la hace visible.
+     */
+    fun closeTabInProfile(
+        tabId: String,
+        onClosed: (closed: TabEntity?, newActiveTab: TabEntity?) -> Unit
+    ) {
+        tabController.closeTabInProfile(tabId) { closed, newActiveTab ->
+            if (closed != null) {
+                thumbnailsFlow.update { it - tabId }
+                // El liveState va por id de PERFIL y era de la pestaña
+                // cerrada; la nueva activa lo repuebla con sus
+                // callbacks de navegación.
+                liveStatesFlow.update { it - closed.profileId }
+            }
+            onClosed(closed, newActiveTab)
+        }
+    }
 }
