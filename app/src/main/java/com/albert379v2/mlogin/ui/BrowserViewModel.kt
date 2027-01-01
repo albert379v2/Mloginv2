@@ -543,10 +543,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val modal = slices.modal
         val activeProfileId = slices.activeProfileId
         // activeTabId guarda el id de la PESTAÑA activa (Paso 4): vale
-        // si esa pestaña se lanzó en esta sesión; la existencia en Room
-        // la verifica activeTabEntity (abajo).
+        // si esa pestaña se lanzó en esta sesión; el estado deriva la
+        // pestaña activa de activeProfileTabs + activeTabId.
         val resolvedActiveId = nav.activeTabId?.takeIf { id -> id in nav.launchedTabIds }
-        val activeTabEntity = activeProfileTabs.firstOrNull { it.id == resolvedActiveId }
         BrowserUiState(
             openTabs = openTabs,
             archivedProfiles = archived,
@@ -565,8 +564,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isInitialized = modal.initialized,
             databaseError = modal.databaseError,
             activeProfileId = activeProfileId,
-            activeProfileTabs = activeProfileTabs,
-            activeTabEntity = activeTabEntity
+            activeProfileTabs = activeProfileTabs
         )
     }.stateIn(
         scope = viewModelScope,

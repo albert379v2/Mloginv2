@@ -39,10 +39,18 @@ data class BrowserUiState(
     /** Id del perfil activo (lo posee ProfileLifecycleController). */
     val activeProfileId: String? = null,
     /** Pestañas del perfil activo, en orden (TabDao.observeTabsForProfile). */
-    val activeProfileTabs: List<TabEntity> = emptyList(),
-    /** La pestaña activa dentro del perfil activo, o null. */
-    val activeTabEntity: TabEntity? = null
+    val activeProfileTabs: List<TabEntity> = emptyList()
 ) {
+    /**
+     * La pestaña activa dentro del perfil activo, derivada de
+     * [activeProfileTabs] y [activeTabId] (Paso 4): así vale igual
+     * construyendo el estado a mano (tests) que desde el ViewModel.
+     * Antes era un campo del constructor que por defecto era null y
+     * dejaba [activeTab], [canReturnToActiveTab] y [activeTabToEnsure]
+     * rotos cuando no se pasaba explícitamente.
+     */
+    val activeTabEntity: TabEntity?
+        get() = activeProfileTabs.firstOrNull { it.id == activeTabId }
     /**
      * Vista "perfil + pestaña activa" (Paso 4): el perfil activo con la
      * URL/título de su pestaña activa. Su [TabProfileEntity.id] sigue

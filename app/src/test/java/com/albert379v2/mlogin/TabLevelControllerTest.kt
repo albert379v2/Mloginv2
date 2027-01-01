@@ -5,6 +5,8 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.albert379v2.mlogin.browser.TabLiveState
 import com.albert379v2.mlogin.data.BrowserDatabase
+import com.albert379v2.mlogin.data.GeolocationSource
+import com.albert379v2.mlogin.data.NewTabProfileConfig
 import com.albert379v2.mlogin.data.ProfileRepository
 import com.albert379v2.mlogin.data.ProfileStorageManager
 import com.albert379v2.mlogin.data.ProfileWithTabs
@@ -14,8 +16,9 @@ import com.albert379v2.mlogin.ui.FindInPageState
 import com.albert379v2.mlogin.ui.ProfileLifecycleController
 import com.albert379v2.mlogin.ui.TabLevelController
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -120,6 +123,30 @@ class TabLevelControllerTest {
         )
     }
 
+    /**
+     * Los métodos del controlador persisten en Room con scope.launch
+     * (fire-and-forget): runCurrent no basta, porque la escritura
+     * suspende en el executor de Room y su reanudación llega después
+     * de que el test ya leyó el estado viejo. Esperar a que el Flow
+     * de Room refleje el cambio es determinista: si ya está, la
+     * primera emisión coincide; si no, la emisión del cambio despierta
+     * el test. Después advanceUntilIdle drena el resto del trabajo en
+     * el dispatcher del test (flujos de UI, callbacks).
+     */
+    private suspend fun awaitActiveTab(profileId: String, expectedId: String?) {
+        db.tabDao().observeTabsForProfile(profileId)
+            .first { tabs -> tabs.firstOrNull { it.isActive }?.id == expectedId }
+    }
+
+    private suspend fun awaitTabsCount(profileId: String, expectedCount: Int) {
+        db.tabDao().observeTabsForProfile(profileId)
+            .first { it.size == expectedCount }
+    }
+
+    private suspend fun awaitNoTabs(profileId: String) {
+        db.tabDao().observeTabsForProfile(profileId).first { it.isEmpty() }
+    }
+
     @Test
     fun selectTabActivatesTabIdAndPersistsActiveInRoom() = runTest {
         buildController(this)
@@ -128,7 +155,8 @@ class TabLevelControllerTest {
         // La hija nace activa en Room; seleccionar la principal cambia
         // la activa a ella, por id de pestaña.
         controller.selectTab(profile.activeTabId)
-        runCurrent()
+        awaitActiveTab(profile.id, profile.activeTabId)
+        advanceUntilIdle()
         assertEquals(profile.activeTabId, activeTabId.value)
         assertFalse(showTabGrid.value)
         assertEquals(
@@ -137,7 +165,8 @@ class TabLevelControllerTest {
         )
         // Y al revés: seleccionar la hija vuelve a activarla.
         controller.selectTab(child.id)
-        runCurrent()
+        awaitActiveTab(profile.id, child.id)
+        advanceUntilIdle()
         assertEquals(child.id, activeTabId.value)
         assertEquals(child.id, db.tabDao().getActiveTabForProfile(profile.id)?.id)
     }
@@ -150,7 +179,8 @@ class TabLevelControllerTest {
         controller.openChildTab(
             profile.activeTabId, "https://example.com/hija"
         ) { created = it }
-        runCurrent()
+        awaitTabsCount(profile.id, 2)
+        advanceUntilIdle()
         assertNotNull(created)
         assertEquals(profile.id, created!!.profileId)
         assertEquals(created!!.id, activeTabId.value)
@@ -166,7 +196,8 @@ class TabLevelControllerTest {
         val child1 = tabs.createChildTab(profile, "https://example.com/1")!!
         val child2 = tabs.createChildTab(profile, "https://example.com/2")!!
         controller.selectTab(child2.id)
-        runCurrent()
+        awaitActiveTab(profile.id, child2.id)
+        advanceUntilIdle()
         assertEquals(child2.id, activeTabId.value)
 
         var closed: TabEntity? = null
@@ -175,7 +206,8 @@ class TabLevelControllerTest {
             closed = c
             newActive = n
         }
-        runCurrent()
+        awaitActiveTab(profile.id, child1.id)
+        advanceUntilIdle()
         assertEquals(child2.id, closed?.id)
         assertNotNull(newActive)
         assertEquals(child1.id, newActive!!.id)
@@ -189,7 +221,8 @@ class TabLevelControllerTest {
         buildController(this)
         val profile = profiles.createNewTab()!!
         controller.selectTab(profile.activeTabId)
-        runCurrent()
+        awaitActiveTab(profile.id, profile.activeTabId)
+        advanceUntilIdle()
         assertEquals(profile.activeTabId, activeTabId.value)
 
         var closed: TabEntity? = null
@@ -198,7 +231,8 @@ class TabLevelControllerTest {
             closed = c
             newActive = n
         }
-        runCurrent()
+        awaitNoTabs(profile.id)
+        advanceUntilIdle()
         assertNotNull(closed)
         assertNull(newActive)
         assertNull(activeTabId.value)
@@ -209,11 +243,20 @@ class TabLevelControllerTest {
     @Test
     fun selectAndPrepareTabActivatesChildTabWithProfile() = runTest {
         buildController(this)
-        val profile = profiles.createNewTab()!!
+        // Perfil sin sincronización por IP (geoSource CUSTOM): el perfil
+        // por defecto es IP_BASED y selectAndPrepareTab pasaría por
+        // runWithPreLaunchSync, que hace una consulta HTTP real de la
+        // IP de salida y nunca completa bajo runTest. Este test cubre
+        // la activación de la pestaña, no el IP sync (lo cubre
+        // ProfileIpSyncTest).
+        val profile = profiles.createNewTabWithConfig(
+            NewTabProfileConfig(label = "Contenedor 1", geoSource = GeolocationSource.CUSTOM)
+        )!!
         val child = tabs.createChildTab(profile, "https://example.com/hija")!!
         var ready: TabEntity? = null
         controller.selectAndPrepareTab(child, profile) { ready = it }
-        runCurrent()
+        awaitActiveTab(profile.id, child.id)
+        advanceUntilIdle()
         assertEquals(child, ready)
         assertEquals(child.id, activeTabId.value)
         assertFalse(showTabGrid.value)
