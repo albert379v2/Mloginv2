@@ -513,14 +513,35 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // combine() solo tiene sobrecargas hasta 5 flujos en esta versión de
+    // kotlinx-coroutines: con 6 flujos el compilador cae a la variante
+    // vararg (Array<Any?>) y la lambda de 6 parámetros no encaja.
+    // Por eso se anidan: primero 5 flujos, luego el sexto.
+    private data class UiSlices(
+        val openTabs: List<TabProfileEntity>,
+        val archived: List<TabProfileEntity>,
+        val nav: NavigationSlices,
+        val modal: ModalSlices,
+        val activeProfileId: String?
+    )
+
     val uiState: StateFlow<BrowserUiState> = combine(
-        repository.openTabs.guardDatabaseErrors(),
-        repository.archivedProfiles.guardDatabaseErrors(),
-        navigationSlicesFlow,
-        modalSlicesFlow,
-        lifecycleController.activeProfileId,
+        combine(
+            repository.openTabs.guardDatabaseErrors(),
+            repository.archivedProfiles.guardDatabaseErrors(),
+            navigationSlicesFlow,
+            modalSlicesFlow,
+            lifecycleController.activeProfileId
+        ) { openTabs, archived, nav, modal, activeProfileId ->
+            UiSlices(openTabs, archived, nav, modal, activeProfileId)
+        },
         activeProfileTabsFlow
-    ) { openTabs, archived, nav, modal, activeProfileId, activeProfileTabs ->
+    ) { slices, activeProfileTabs ->
+        val openTabs = slices.openTabs
+        val archived = slices.archived
+        val nav = slices.nav
+        val modal = slices.modal
+        val activeProfileId = slices.activeProfileId
         // activeTabId guarda el id de la PESTAÑA activa (Paso 4): vale
         // si esa pestaña se lanzó en esta sesión; la existencia en Room
         // la verifica activeTabEntity (abajo).
