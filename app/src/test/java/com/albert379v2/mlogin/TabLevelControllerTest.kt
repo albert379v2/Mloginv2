@@ -200,12 +200,12 @@ class TabLevelControllerTest {
         advanceUntilIdle()
         assertEquals(child2.id, activeTabId.value)
 
-        var closed: TabEntity? = null
-        var newActive: TabEntity? = null
-        controller.closeTabInProfile(child2.id) { c, n ->
-            closed = c
-            newActive = n
-        }
+        // Cierre con la versión suspendida: al retornar, el borrado en
+        // Room, la reasignación de la activa y los flujos de UI ya
+        // están hechos. La versión con callback es fire-and-forget y
+        // su estado final no es observable de forma determinista
+        // (ver closeTabInProfileSuspend).
+        val (closed, newActive) = controller.closeTabInProfileSuspend(child2.id)
         awaitActiveTab(profile.id, child1.id)
         advanceUntilIdle()
         assertEquals(child2.id, closed?.id)
@@ -225,12 +225,9 @@ class TabLevelControllerTest {
         advanceUntilIdle()
         assertEquals(profile.activeTabId, activeTabId.value)
 
-        var closed: TabEntity? = null
-        var newActive: TabEntity? = null
-        controller.closeTabInProfile(profile.activeTabId) { c, n ->
-            closed = c
-            newActive = n
-        }
+        // Igual que en el test anterior: versión suspendida, el
+        // retorno es la confirmación de que el cierre terminó.
+        val (closed, newActive) = controller.closeTabInProfileSuspend(profile.activeTabId)
         awaitNoTabs(profile.id)
         advanceUntilIdle()
         assertNotNull(closed)

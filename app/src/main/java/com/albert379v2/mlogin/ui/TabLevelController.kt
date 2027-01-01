@@ -145,30 +145,58 @@ class TabLevelController(
         onClosed: (closed: TabEntity?, newActiveTab: TabEntity?) -> Unit
     ) {
         scope.launch {
-            val wasActive = tabId == activeTabId.value
-            val closed = tabs.closeTabInProfile(tabId)
-            if (closed != null) {
-                launchedTabIds.update { it - tabId }
-                // liveStates va por id de PERFIL (los delegates del motor
-                // reportan con el id del perfil): su limpieza la hace el
-                // ViewModel con closed.profileId.
-            }
-            val newActiveTab = if (closed != null && wasActive) {
-                val next = tabs.getActiveTabForProfile(closed.profileId)
-                if (next != null) {
-                    activeTabId.value = next.id
-                    launchedTabIds.update { it + next.id }
-                    showTabGrid.value = false
-                } else {
-                    activeTabId.value = null
-                    showTabGrid.value = true
-                }
-                next
-            } else {
-                null
-            }
+            val (closed, newActiveTab) = closeTabInProfileSuspend(tabId)
             onClosed(closed, newActiveTab)
         }
+    }
+
+    /**
+     * Núcleo suspendido de [closeTabInProfile]: hace TODO el trabajo
+     * (borrar en Room, reasignar la activa, actualizar los flujos de
+     * UI) y solo devuelve cuando ya está hecho. La versión con
+     * callback lo lanza en [scope] (fire-and-forget, como la usa la
+     * UI), pero quien necesita observar el resultado —un test, o un
+     * llamador que encadene otra acción— llama a esta versión y sabe
+     * que al retornar el cierre está completo.
+     *
+     * Por qué hace falta: el cierre antiguo era solo `scope.launch`
+     * y su estado final (activeTabId/showTabGrid/callback) se
+     * actualizaba DESPUÉS de varias llamadas suspendidas a Room,
+     * que corren en el executor real de Room, no en el dispatcher
+     * del test. Esperar a que el Flow de Room emitiese "sin
+     * pestañas" no garantizaba nada: esa emisión la dispara el
+     * borrado, que ocurre ANTES de que el launch actualice la UI.
+     * `advanceUntilIdle()` tampoco ayuda: solo drena el dispatcher
+     * del test, no los hilos reales de Room. El test leía entonces
+     * el estado viejo (activeTabId todavía con la pestaña cerrada,
+     * showTabGrid en false, callback sin llamar) y fallaba de forma
+     * intermitente según la carrera. Con la versión suspendida no
+     * hay carrera que ganar: el retorno ES la confirmación.
+     */
+    suspend fun closeTabInProfileSuspend(tabId: String): Pair<TabEntity?, TabEntity?> {
+        val wasActive = tabId == activeTabId.value
+        val closed = tabs.closeTabInProfile(tabId)
+        if (closed != null) {
+            launchedTabIds.update { it - tabId }
+            // liveStates va por id de PERFIL (los delegates del motor
+            // reportan con el id del perfil): su limpieza la hace el
+            // ViewModel con closed.profileId.
+        }
+        val newActiveTab = if (closed != null && wasActive) {
+            val next = tabs.getActiveTabForProfile(closed.profileId)
+            if (next != null) {
+                activeTabId.value = next.id
+                launchedTabIds.update { it + next.id }
+                showTabGrid.value = false
+            } else {
+                activeTabId.value = null
+                showTabGrid.value = true
+            }
+            next
+        } else {
+            null
+        }
+        return closed to newActiveTab
     }
 
     fun onLocationChanged(tabId: String, url: String) {

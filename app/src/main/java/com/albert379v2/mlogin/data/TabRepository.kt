@@ -151,7 +151,17 @@ class TabRepository(
         if (remaining.isEmpty()) {
             profileDao.updateLastActiveTab(tab.profileId, null, now)
         } else if (wasActive) {
-            val next = remaining.first()
+            // Al cerrar la pestaña activa se activa la VECINA, no la
+            // primera de la lista: la anterior en orden de pestañas y,
+            // si no hay anterior (se cerró la primera), la siguiente.
+            // Es el comportamiento estándar de un navegador y es lo que
+            // espera el usuario: cerrar la última hija activa vuelve a
+            // la hija anterior, no a la pestaña principal.
+            // El código anterior usaba remaining.first() (la principal,
+            // sortOrder más bajo), así que al cerrar la hija 2 la
+            // activa pasaba a ser la principal y nunca la hija 1.
+            val next = remaining.lastOrNull { it.sortOrder < tab.sortOrder }
+                ?: remaining.first()
             tabDao.setActiveTab(tab.profileId, next.id)
             profileDao.updateLastActiveTab(tab.profileId, next.id, now)
         }
