@@ -43,6 +43,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -153,6 +154,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeTabIdFlow.value = tabId
                 launchedTabIdsFlow.update { it + tabId }
                 showTabGridFlow.value = false
+                showProfileListFlow.value = false
                 findInPageFlow.value = FindInPageState()
             }
 
@@ -445,7 +447,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val showTabGrid: Boolean,
         val liveStates: Map<String, TabLiveState>,
         val thumbnails: Map<String, Bitmap>,
-        val suspendedTabIds: Set<String>
+        val suspendedTabIds: Set<String>,
+        /** Paso 5: lista de perfiles visible con un perfil activo (keep-alive). */
+        val showProfileList: Boolean = false
     )
 
     private data class ModalSlices(
@@ -459,16 +463,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val databaseError: String?
     )
 
+    /**
+     * Paso 5 (keep-alive): la lista de perfiles puede mostrarse con
+     * un perfil activo, sin detenerlo. Es un flag aparte de
+     * [showTabGridFlow] porque la raíz distingue: con perfil activo
+     * y cuadrícula se muestra la cuadrícula de PESTAÑAS, con perfil
+     * activo y lista se muestra la lista de PERFILES.
+     */
+    private val showProfileListFlow = MutableStateFlow(false)
+
     private val navigationSlicesFlow = combine(
         combine(
-            activeTabIdFlow,
-            launchedTabIdsFlow,
-            showTabGridFlow,
-            liveStatesFlow,
-            thumbnailsFlow
-        ) { a, launched, g, l, t -> NavigationSlices(a, launched, g, l, t, emptySet()) },
-        suspendedTabIdsFlow
-    ) { nav, suspended -> nav.copy(suspendedTabIds = suspended) }
+            combine(
+                activeTabIdFlow,
+                launchedTabIdsFlow,
+                showTabGridFlow,
+                liveStatesFlow,
+                thumbnailsFlow
+            ) { a, launched, g, l, t -> NavigationSlices(a, launched, g, l, t, emptySet()) },
+            suspendedTabIdsFlow
+        ) { nav, suspended -> nav.copy(suspendedTabIds = suspended) },
+        showProfileListFlow
+    ) { nav, showList -> nav.copy(showProfileList = showList) }
 
     private val modalSlicesFlow = combine(
         combine(editingTabFlow, renamingTabFlow, closingTabFlow, newTabSetupSlotFlow) { e, r, c, n ->
@@ -561,6 +577,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             activeTabId = resolvedActiveId,
             launchedTabIds = nav.launchedTabIds,
             showTabGrid = nav.showTabGrid || resolvedActiveId == null,
+            showProfileList = nav.showProfileList,
             liveStates = nav.liveStates,
             thumbnails = nav.thumbnails,
             suspendedTabIds = nav.suspendedTabIds,
@@ -585,6 +602,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             try {
                 repository.loadExistingProfiles()
+                // Paso 5: perfiles que quedaron ACTIVE en Room de un
+                // arranque anterior (la app se cerró sin detenerlos
+                // o Android mató el proceso) no tienen sesiones
+                // vivas en este proceso: reconciliarlos a CLOSED con
+                // snapshot en silencio, para no mostrarlos como "en
+                // ejecución" en la lista. Al tocarlos se relanzan
+                // por URL con IP sync, como hoy. Solo en arranque
+                // en frío: el ViewModel sobrevive a la rotación y
+                // el init no se repite.
+                repository.openTabs.first().forEach { repository.closeProfile(it.id) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IllegalStateException) {
@@ -647,10 +674,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setTabGridVisible(visible: Boolean) {
         showTabGridFlow.value = visible
+        // La cuadrícula de pestañas y la lista de perfiles son dos
+        // vistas distintas: abrir/cerrar la cuadrícula nunca muestra
+        // la lista (esa es goToProfileList, Paso 5).
+        showProfileListFlow.value = false
         if (visible) {
             findInPageFlow.value = FindInPageState()
         }
     }
+
+    /**
+     * Paso 5 (keep-alive): salir a la lista de perfiles. Solo cambia
+     * la vista: el perfil sigue ACTIVE con sus sesiones vivas. NO
+     * llama a stopProfile — detener es solo Stop explícito o el
+     * auto-stop de 30 minutos en segundo plano.
+     */
+    fun goToProfileList() {
+        showTabGridFlow.value = true
+        showProfileListFlow.value = true
+    }
+
+    /** La app pasó a segundo plano con (quizá) un perfil activo. */
+    fun noteAppBackgrounded() = lifecycleController.noteAppBackgrounded()
+
+    /** La app volvió a primer plano: auto-stop si toca (Paso 5). */
+    fun checkAutoStopOnResume(onStopped: (ProfileSnapshot) -> Unit) =
+        lifecycleController.checkAutoStopOnResume(onStopped)
 
     fun onTabSuspended(tabId: String) {
         suspendedTabIdsFlow.update { it + tabId }

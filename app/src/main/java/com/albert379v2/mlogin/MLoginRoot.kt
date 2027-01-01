@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +44,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.albert379v2.mlogin.browser.ContextMenuRequest
 import com.albert379v2.mlogin.browser.ProxyBlockLog
@@ -170,6 +174,33 @@ internal fun MLoginRoot(
         }
     }
 
+    // Paso 5 (keep-alive, como Chrome): el reloj de auto-stop corre
+    // en SEGUNDO PLANO. Al salir la app, se anota el momento; al
+    // volver, si pasaron 30 minutos el perfil activo se detiene solo
+    // (snapshot + cerrar sus sesiones Gecko). Una rotación también
+    // dispara ON_STOP/ON_START, pero pasan milisegundos: no detiene
+    // nada. Salir a la lista de perfiles NO anota nada: con la app
+    // en primer plano el perfil se queda activo hasta Stop.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> viewModel.noteAppBackgrounded()
+                Lifecycle.Event.ON_START -> viewModel.checkAutoStopOnResume { snapshot ->
+                    engineManager.closeProfileSessions(
+                        tabIds = snapshot.tabIds,
+                        contextId = snapshot.contextId,
+                        clearContextStorage = false,
+                        hasRemainingProfiles = true
+                    )
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // Handle system Back cleanly across modals, web prompts, find bar, tab grid, and browser history
     BackHandler(
         enabled = isFullScreen ||
@@ -241,6 +272,20 @@ internal fun MLoginRoot(
                 canCreateNewTab = uiState.canCreateNewTab,
                 findInPage = uiState.findInPage,
                 profileIdentity = uiState.activeProfileIdentity,
+                // Paso 5: Stop explícito desde la barra. "Perfiles"
+                // ya no detiene: solo va a la lista.
+                onStopProfile = activeTab?.let { profile ->
+                    {
+                        viewModel.stopProfile(profile.id) { snapshot ->
+                            engineManager.closeProfileSessions(
+                                tabIds = snapshot.tabIds,
+                                contextId = snapshot.contextId,
+                                clearContextStorage = false,
+                                hasRemainingProfiles = true
+                            )
+                        }
+                    }
+                },
                 onSubmitUrl = { url ->
                     uiState.activeTabId?.let { engineManager.loadUrl(it, url) }
                 },
@@ -433,7 +478,10 @@ internal fun MLoginRoot(
         // (onProfileLaunched pone showTabGrid en false) y la cuadrícula
         // solo se abre desde el botón contador de la barra, como vista
         // general de las pestañas del perfil activo:
-        // a. Sin perfil activo: lista de PERFILES (TabManagerGridScreen).
+        // a. Sin perfil activo, o con showProfileList (Paso 5): lista
+        //    de PERFILES (TabManagerGridScreen). Con perfil activo la
+        //    lista ya NO lo detiene: sigue en marcha hasta Stop o el
+        //    auto-stop de 30 minutos en segundo plano.
         // b. Con perfil activo y cuadrícula abierta desde el contador:
         //    solo las PESTAÑAS de ese perfil (ProfileTabGridScreen).
         // c. Sin cuadrícula: el navegador (BrowserTopBar + GeckoView).
@@ -443,7 +491,7 @@ internal fun MLoginRoot(
                 modifier = Modifier.fillMaxSize()
             ) {
                 val activeProfile = uiState.activeTab
-                if (activeProfile != null) {
+                if (activeProfile != null && !uiState.showProfileList) {
                     ProfileTabGridScreen(
                         profile = activeProfile,
                         tabs = uiState.activeProfileTabs,
@@ -497,9 +545,14 @@ internal fun MLoginRoot(
                             }
                         },
                         onBackToProfiles = {
-                            // Volver a la lista de perfiles: stop en
-                            // silencio (snapshot, sin borrar) y mostrar
-                            // la lista; onProfileClosed pone el grid.
+                            // Paso 5 (keep-alive): "Perfiles" solo va
+                            // a la lista; el perfil sigue ACTIVE con
+                            // sus sesiones vivas. Detener es solo el
+                            // botón Stop (onStopProfile) o el
+                            // auto-stop de 30 minutos en segundo plano.
+                            viewModel.goToProfileList()
+                        },
+                        onStopProfile = {
                             viewModel.stopProfile(activeProfile.id) { snapshot ->
                                 engineManager.closeProfileSessions(
                                     tabIds = snapshot.tabIds,

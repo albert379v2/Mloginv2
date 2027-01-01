@@ -26,6 +26,16 @@ import kotlinx.coroutines.sync.withLock
  * se libera el motor para el siguiente perfil. Solo un perfil activo
  * a la vez.
  *
+ * Paso 5 (keep-alive, como Chrome): salir a la lista de perfiles NO
+ * detiene el perfil — sigue activo con sus sesiones vivas hasta que
+ * el usuario le da a Stop o pasan [AUTO_STOP_AFTER_MS] en segundo
+ * plano, momento en que se detiene solo. Volver antes del límite
+ * reanuda sin recargar ni re-sincronizar la IP; volver después se
+ * trata como un lanzamiento nuevo (con su IP sync). La marca de
+ * tiempo vive en memoria: si Android mata el proceso, el perfil
+ * queda ACTIVE en Room pero sin sesiones, y al tocarlo se lanza de
+ * nuevo con IP sync, como antes.
+ *
  * Vive en su propio archivo con su propio [Mutex] ([profileMutex]):
  * las pulsaciones rápidas no dejan dos perfiles ACTIVE ni un
  * snapshot a medias. Las funciones públicas toman el Mutex y
@@ -42,8 +52,14 @@ import kotlinx.coroutines.sync.withLock
 class ProfileLifecycleController(
     private val scope: CoroutineScope,
     private val profiles: ProfileRepository,
-    private val host: Host
+    private val host: Host,
+    /** Reloj inyectable para probar el auto-stop sin esperar 30 min. */
+    private val nowMs: () -> Long = System::currentTimeMillis
 ) {
+    companion object {
+        /** Tiempo en segundo plano tras el cual el perfil se detiene solo. */
+        const val AUTO_STOP_AFTER_MS: Long = 30L * 60 * 1000
+    }
     /** Lo que el controlador necesita del ViewModel que lo aloja. */
     interface Host {
         /**
@@ -64,6 +80,15 @@ class ProfileLifecycleController(
     private val profileMutex = Mutex()
     private val activeProfileIdFlow = MutableStateFlow<String?>(null)
     val activeProfileId: StateFlow<String?> = activeProfileIdFlow.asStateFlow()
+
+    /**
+     * Momento (ms) en que la app pasó a segundo plano con un perfil
+     * activo, o null si está en primer plano o no hay perfil activo.
+     * Solo se registra con perfil activo: sin perfil no hay nada que
+     * detener solo. Se limpia al volver a primer plano y al detener
+     * el perfil por cualquier vía.
+     */
+    private var backgroundedAtMs: Long? = null
 
     private val preparingProfileFlow = MutableStateFlow<PreparingProfileState?>(null)
     val preparingProfile: StateFlow<PreparingProfileState?> = preparingProfileFlow.asStateFlow()
@@ -91,10 +116,61 @@ class ProfileLifecycleController(
     /** Cierra un perfil guardando su snapshot en silencio (botón stop). */
     fun stopProfile(profileId: String, onStopped: (ProfileRepository.ProfileSnapshot) -> Unit) {
         scope.launch {
-            val snapshot = profileMutex.withLock { closeProfileLocked(profileId) }
-            if (snapshot != null) onStopped(snapshot)
+            stopProfileSuspend(profileId)?.let(onStopped)
         }
     }
+
+    /** Núcleo suspendido de [stopProfile]: el retorno ES la confirmación. */
+    suspend fun stopProfileSuspend(profileId: String): ProfileRepository.ProfileSnapshot? =
+        profileMutex.withLock { closeProfileLocked(profileId) }
+
+    /**
+     * La app pasó a segundo plano (Paso 5): si hay un perfil activo,
+     * arranca su reloj de auto-stop. Salir a la lista de perfiles NO
+     * llama a esto: estando la app en primer plano el perfil se queda
+     * activo indefinidamente hasta Stop, como en Chrome.
+     */
+    fun noteAppBackgrounded(now: Long = nowMs()) {
+        if (activeProfileIdFlow.value != null) {
+            backgroundedAtMs = now
+        }
+    }
+
+    /**
+     * La app volvió a primer plano: si el perfil activo lleva
+     * [AUTO_STOP_AFTER_MS] o más en segundo plano, se detiene solo
+     * (snapshot silencioso + [onStopped] para cerrar sus sesiones
+     * Gecko); si no, se reanuda tal cual, sin detener ni
+     * re-sincronizar. Sin marca de tiempo o sin perfil activo, no
+     * hace nada. Versión con callback para la UI; el núcleo
+     * suspendido es [checkAutoStopSuspend].
+     */
+    fun checkAutoStopOnResume(onStopped: (ProfileRepository.ProfileSnapshot) -> Unit) {
+        scope.launch {
+            checkAutoStopSuspend()?.let(onStopped)
+        }
+    }
+
+    /**
+     * Núcleo suspendido de [checkAutoStopOnResume]: devuelve el
+     * snapshot si el perfil se detuvo solo, o null si sigue activo.
+     * El retorno ES la confirmación, para que los tests no dependan
+     * de carreras con el executor de Room (mismo patrón que
+     * closeTabInProfileSuspend).
+     */
+    suspend fun checkAutoStopSuspend(now: Long = nowMs()): ProfileRepository.ProfileSnapshot? =
+        profileMutex.withLock {
+            val startedAt = backgroundedAtMs
+            backgroundedAtMs = null
+            val activeId = activeProfileIdFlow.value
+            if (activeId == null || startedAt == null ||
+                now - startedAt < AUTO_STOP_AFTER_MS
+            ) {
+                null
+            } else {
+                closeProfileLocked(activeId)
+            }
+        }
 
     /** Cambia de perfil: cierra el anterior (snapshot silencioso) y lanza el siguiente. */
     fun switchProfile(
@@ -132,6 +208,17 @@ class ProfileLifecycleController(
 
     /** Asume profileMutex: marca ACTIVE y avisa al host para activar la UI. */
     private suspend fun launchProfileLocked(profileId: String): ProfileWithTabs? {
+        // Paso 5: solo UN perfil activo. Con keep-alive, lanzar otro
+        // perfil desde la lista ya no pasa por un stop previo en la
+        // UI (salir a la lista no detiene), así que el lanzamiento
+        // mismo detiene el anterior: si no, quedarían dos perfiles
+        // ACTIVE con sesiones vivas. Reanudar el mismo perfil no
+        // cierra nada. switchProfile ya cerró el anterior, así que
+        // ahí esto es un no-op (activeProfileId ya es null).
+        val currentActive = activeProfileIdFlow.value
+        if (currentActive != null && currentActive != profileId) {
+            closeProfileLocked(currentActive)
+        }
         val launched = profiles.launchProfile(profileId) ?: return null
         activeProfileIdFlow.value = profileId
         host.onProfileLaunched(launched)
@@ -142,6 +229,9 @@ class ProfileLifecycleController(
     private suspend fun closeProfileLocked(profileId: String): ProfileRepository.ProfileSnapshot? {
         val snapshot = profiles.closeProfile(profileId) ?: return null
         if (activeProfileIdFlow.value == profileId) activeProfileIdFlow.value = null
+        // Detenido por cualquier vía (Stop, cambio de perfil o
+        // auto-stop): el reloj de segundo plano ya no aplica.
+        backgroundedAtMs = null
         host.onProfileClosed(snapshot)
         return snapshot
     }

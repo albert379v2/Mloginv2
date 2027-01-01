@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
@@ -54,6 +55,7 @@ import com.albert379v2.mlogin.data.TabEntity
 import com.albert379v2.mlogin.data.TabProfileEntity
 import com.albert379v2.mlogin.data.TabRepository
 import com.albert379v2.mlogin.ui.theme.AmberProxy
+import com.albert379v2.mlogin.ui.theme.CoralAlert
 import com.albert379v2.mlogin.ui.theme.CyberTeal
 import com.albert379v2.mlogin.ui.theme.ElevatedContainer
 import com.albert379v2.mlogin.ui.theme.HairlineBorder
@@ -74,10 +76,10 @@ import com.albert379v2.mlogin.ui.theme.TealContainer
  * tarjeta la hace visible; la X cierra esa pestaña (no el perfil);
  * "Nueva pestaña" crea una hija dentro del perfil.
  *
- * El encabezado muestra el nombre del perfil, el contador de pestañas
- * y el botón "Perfiles" (cerrar el perfil en silencio y volver a la
- * lista de perfiles). Crear un perfil nuevo solo se hace desde esa
- * lista, nunca desde aquí.
+ * El encabezado muestra el nombre del perfil, el contador de pestañas,
+ * el botón "Perfiles" (volver a la lista SIN detener el perfil, Paso 5)
+ * y el botón Stop (detener el perfil). Crear un perfil nuevo solo se
+ * hace desde esa lista, nunca desde aquí.
  */
 @Composable
 fun ProfileTabGridScreen(
@@ -95,6 +97,13 @@ fun ProfileTabGridScreen(
     onCreateNewTab: () -> Unit,
     onBackToProfiles: () -> Unit,
     onReturnToActiveTab: () -> Unit,
+    /**
+     * Paso 5 (keep-alive): Stop explícito del perfil activo desde
+     * dentro del navegador. "Perfiles" ya NO detiene: solo va a la
+     * lista. Sin Stop, el perfil se queda activo hasta el auto-stop
+     * de 30 minutos en segundo plano.
+     */
+    onStopProfile: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val barrierInteractionSource = remember { MutableInteractionSource() }
@@ -112,7 +121,7 @@ fun ProfileTabGridScreen(
             .navigationBarsPadding()
             .testTag("profile_tab_grid")
     ) {
-        // Header: nombre del perfil, contador, Perfiles / Volver / +.
+        // Header: nombre del perfil, contador, Perfiles / Volver / Stop / +.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -191,6 +200,23 @@ fun ProfileTabGridScreen(
                     }
                     Spacer(modifier = Modifier.width(4.dp))
                 }
+
+                FilledIconButton(
+                    onClick = onStopProfile,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = CoralAlert,
+                        contentColor = OnCyberTeal
+                    ),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("profile_tab_stop_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Stop,
+                        contentDescription = "Detener perfil"
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
 
                 FilledIconButton(
                     onClick = onCreateNewTab,

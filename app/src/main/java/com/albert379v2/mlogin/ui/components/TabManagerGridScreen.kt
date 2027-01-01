@@ -700,6 +700,15 @@ private fun ProfileRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    // Paso 5 (keep-alive): el perfil activo se distingue
+                    // a simple vista en la lista — chip verde "Activo"
+                    // además del borde azul y el botón Stop rojo. Sin
+                    // él no se sabría cuál sigue en marcha al salir a
+                    // la lista sin detenerlo.
+                    if (isActive) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        SmallChip("Activo", TealContainer, CyberTeal)
+                    }
                     if (tab.statusLabel.isNotBlank()) {
                         Spacer(modifier = Modifier.width(6.dp))
                         SmallChip(tab.statusLabel, TealContainer, CyberTeal)

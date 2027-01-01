@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -104,6 +105,12 @@ fun BrowserTopBar(
     findInPage: FindInPageState,
     /** Identidad del perfil activo (Paso 4b): null sin perfil activo. */
     profileIdentity: ProfileIdentity? = null,
+    /**
+     * Paso 5 (keep-alive): Stop explícito del perfil activo desde
+     * dentro del navegador. Null = sin botón (la lista de perfiles
+     * ya tiene su propio Stop por perfil).
+     */
+    onStopProfile: (() -> Unit)? = null,
     onSubmitUrl: (String) -> Unit,
     onReloadOrStop: () -> Unit,
     onGoBack: () -> Unit,
@@ -408,6 +415,7 @@ fun BrowserTopBar(
                 if (profileIdentity != null) {
                     ProfileIdentityStrip(
                         identity = profileIdentity,
+                        onStopProfile = onStopProfile,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("profile_identity_strip")
@@ -926,6 +934,7 @@ private val ProfileAvatarPalette = listOf(ChromeBlue, CyberTeal, AmberProxy, Cor
 @Composable
 private fun ProfileIdentityStrip(
     identity: ProfileIdentity,
+    onStopProfile: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val avatarColor = ProfileAvatarPalette[
@@ -979,8 +988,28 @@ private fun ProfileIdentityStrip(
                 color = SlateTextSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.testTag("profile_identity_detail")
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .testTag("profile_identity_detail")
             )
+        }
+        // Paso 5: Stop explícito del perfil activo. "Perfiles" ya no
+        // detiene, así que el stop vive aquí y en la lista.
+        if (onStopProfile != null) {
+            Spacer(modifier = Modifier.width(4.dp))
+            IconButton(
+                onClick = onStopProfile,
+                modifier = Modifier
+                    .size(32.dp)
+                    .testTag("profile_identity_stop_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Stop,
+                    contentDescription = "Detener perfil",
+                    tint = CoralAlert,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }

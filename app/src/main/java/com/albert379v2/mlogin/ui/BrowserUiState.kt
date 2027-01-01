@@ -46,6 +46,13 @@ data class BrowserUiState(
     val activeTabId: String? = null,
     val launchedTabIds: Set<String> = emptySet(),
     val showTabGrid: Boolean = true,
+    /**
+     * Paso 5 (keep-alive): la lista de perfiles está visible con un
+     * perfil activo, sin detenerlo. Con showProfileList la raíz
+     * muestra la lista de PERFILES; sin él y con showTabGrid, la
+     * cuadrícula de PESTAÑAS del perfil activo.
+     */
+    val showProfileList: Boolean = false,
     val liveStates: Map<String, TabLiveState> = emptyMap(),
     val thumbnails: Map<String, Bitmap> = emptyMap(),
     /** Pestañas activas dormidas por ahorro de memoria (sin sesión viva). */
